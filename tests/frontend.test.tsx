@@ -12,21 +12,17 @@ afterEach(() => {
 });
 
 describe('ChatFlow Frontend Auth & Store', () => {
-  it('renders ChatFlow sign-in and switches across authentication tabs cleanly', () => {
+  it('renders ChatFlow Google-only sign-in and optional QR device link toggle', () => {
     render(<AuthScreen />);
 
     expect(screen.getByText('ChatFlow')).toBeInTheDocument();
     expect(screen.getByText('Connect. Communicate. Stay Close.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /continue with google/i })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('tab', { name: /^create$/i }));
-    expect(screen.getByPlaceholderText(/alex rivera/i)).toBeInTheDocument();
+    expect(screen.queryByPlaceholderText(/enter your password/i)).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('tab', { name: /phone otp/i }));
-    expect(screen.getByText(/send one-time code/i)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('tab', { name: /sign in/i }));
-    fireEvent.click(screen.getByRole('button', { name: /recover deleted account/i }));
-    expect(screen.getByText(/account recovery code/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /link a signed-in device with qr/i }));
+    expect(screen.getByRole('button', { name: /back to google sign-in/i })).toBeInTheDocument();
   });
 
   it('reconciles optimistic messages by clientMessageId without duplicates and clears state on logout', () => {

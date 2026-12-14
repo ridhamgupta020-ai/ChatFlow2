@@ -7,11 +7,14 @@ import {
   generateOpaqueToken,
   hashSecret,
   hashToken,
+  isSafePublicHttpUrl,
   verifySecret,
 } from '../lib/crypto.ts';
+import { createDistributedRateLimiter } from '../lib/ratelimit.ts';
 import {
   clearSessionCookie,
-  createRateLimiter,
+  invalidateSessionCacheById,
+  invalidateSessionCachesForUser,
   requireAuth,
   setSessionCookie,
   writeAuditLog,
@@ -19,7 +22,12 @@ import {
 } from '../middleware/auth.ts';
 
 const authRouter = Router();
-const authLimiter = createRateLimiter({ windowMs: 60_000, maxRequests: 30, keyPrefix: 'auth' });
+const authLimiter = createDistributedRateLimiter({
+  prefix: 'auth',
+  maxRequests: 30,
+  window: '1 m',
+  windowMs: 60_000,
+});
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 14; // 14 days
 
 function createUserSession(params: {
@@ -433,6 +441,139 @@ authRouter.post('/phone/verify-otp', authLimiter, (req: Request, res: Response) 
   });
 });
 
+authRouter.post('/google-exchange', authLimiter, async (req: Request, res: Response) => {
+  const { googleAccessToken, idToken, deviceName } = req.body ?? {};
+  if (!googleAccessToken && !idToken) {
+    res.status(400).json({ error: 'Google token is required' });
+    return;
+  }
+
+  interface VerifiedGoogleProfile {
+    sub: string;
+    email?: string;
+    email_verified?: boolean | string;
+    name?: string;
+    picture?: string;
+  }
+
+  let profile: VerifiedGoogleProfile | null = null;
+
+  try {
+    if (typeof googleAccessToken === 'string' && googleAccessToken.trim()) {
+      const resp = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+        headers: { Authorization: `Bearer ${googleAccessToken.trim()}` },
+      });
+      if (resp.ok) {
+        const info = (await resp.json()) as VerifiedGoogleProfile;
+        if (info.sub) {
+          profile = info;
+        }
+      }
+    }
+
+    if (!profile && typeof idToken === 'string' && idToken.trim()) {
+      const resp = await fetch(
+        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken.trim())}`,
+      );
+      if (resp.ok) {
+        const info = (await resp.json()) as VerifiedGoogleProfile;
+        if (info.sub) {
+          profile = info;
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Google token verification network error:', err);
+  }
+
+  if (!profile || !profile.sub) {
+    res.status(401).json({ error: 'Google token verification failed' });
+    return;
+  }
+
+  const db = getDb();
+  const normalizedEmail = profile.email ? profile.email.toLowerCase().trim() : null;
+  const existing = db
+    .prepare(
+      'SELECT id, is_suspended, deleted_at FROM users WHERE external_auth_id = ? OR (email IS NOT NULL AND email = ?)',
+    )
+    .get(profile.sub, normalizedEmail ?? '') as
+    | { id: string; is_suspended: number; deleted_at: string | null }
+    | undefined;
+
+  const safeAvatar = isSafePublicHttpUrl(profile.picture ?? '')?.toString() ?? null;
+
+  let userId: string;
+  if (existing) {
+    if (existing.is_suspended || existing.deleted_at) {
+      res.status(403).json({ error: 'Account unavailable' });
+      return;
+    }
+    userId = existing.id;
+    db.prepare(`UPDATE users SET external_auth_id = COALESCE(external_auth_id, ?) WHERE id = ?`).run(
+      profile.sub,
+      userId,
+    );
+    if (safeAvatar) {
+      db.prepare(
+        `UPDATE user_profiles SET avatar_url = COALESCE(avatar_url, ?), updated_at = ? WHERE user_id = ?`,
+      ).run(safeAvatar, new Date().toISOString(), userId);
+    }
+  } else {
+    const baseName = (normalizedEmail?.split('@')[0] ?? 'user')
+      .replace(/[^a-zA-Z0-9_]/g, '_')
+      .slice(0, 18);
+    const chosenUsername = `${baseName}_${crypto.randomInt(100, 999)}`;
+    const displayName = profile.name?.trim() || chosenUsername;
+
+    userId = provisionNewUser({
+      authProvider: 'google',
+      externalAuthId: profile.sub,
+      email: normalizedEmail,
+      username: chosenUsername,
+      displayName,
+    });
+
+    if (safeAvatar) {
+      db.prepare(`UPDATE user_profiles SET avatar_url = ? WHERE user_id = ?`).run(safeAvatar, userId);
+    }
+  }
+
+  const session = createUserSession({
+    userId,
+    deviceName: typeof deviceName === 'string' ? deviceName : 'Web Browser',
+    userAgent: req.headers['user-agent'],
+    ipAddress: req.ip,
+  });
+
+  setSessionCookie(res, session.token, Math.floor(SESSION_TTL_MS / 1000));
+  writeAuditLog({
+    actorId: userId,
+    action: 'auth.google_login',
+    targetType: 'session',
+    targetId: session.sessionId,
+    ipAddress: req.ip,
+  });
+
+  res.json({
+    accessToken: session.token,
+    sessionId: session.sessionId,
+    deviceId: session.deviceId,
+    expiresAt: session.expiresAt,
+    user: getFullUserState(userId),
+  });
+});
+
+authRouter.get('/public-config', (_req: Request, res: Response) => {
+  const supabaseUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || null;
+  const supabaseAnonKey = process.env.SUPABASE_ANON_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || null;
+  res.json({
+    supabaseUrl,
+    supabaseAnonKey,
+    googleOnly: true,
+  });
+});
+
 authRouter.post('/supabase-exchange', authLimiter, async (req: Request, res: Response) => {
   const { supabaseAccessToken, username, deviceName } = req.body ?? {};
   if (!supabaseAccessToken || typeof supabaseAccessToken !== 'string') {
@@ -453,6 +594,12 @@ authRouter.post('/supabase-exchange', authLimiter, async (req: Request, res: Res
     | { id: string; is_suspended: number; deleted_at: string | null }
     | undefined;
 
+  const rawAvatar =
+    (supaUser.user_metadata?.avatar_url as string | undefined) ||
+    (supaUser.user_metadata?.picture as string | undefined) ||
+    '';
+  const safeAvatar = isSafePublicHttpUrl(rawAvatar)?.toString() ?? null;
+
   let userId: string;
   if (existing) {
     if (existing.is_suspended || existing.deleted_at) {
@@ -460,6 +607,11 @@ authRouter.post('/supabase-exchange', authLimiter, async (req: Request, res: Res
       return;
     }
     userId = existing.id;
+    if (safeAvatar) {
+      db.prepare(
+        `UPDATE user_profiles SET avatar_url = COALESCE(avatar_url, ?), updated_at = ? WHERE user_id = ?`,
+      ).run(safeAvatar, new Date().toISOString(), userId);
+    }
   } else {
     const baseName = (supaUser.email?.split('@')[0] ?? 'user').replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 18);
     const chosenUsername =
@@ -479,6 +631,10 @@ authRouter.post('/supabase-exchange', authLimiter, async (req: Request, res: Res
       username: chosenUsername,
       displayName,
     });
+
+    if (safeAvatar) {
+      db.prepare(`UPDATE user_profiles SET avatar_url = ? WHERE user_id = ?`).run(safeAvatar, userId);
+    }
   }
 
   const session = createUserSession({
@@ -507,9 +663,10 @@ authRouter.get('/me', requireAuth, (req: AuthRequest, res: Response) => {
   res.json({ user, sessionId: req.user!.sessionId, deviceId: req.user!.deviceId });
 });
 
-authRouter.post('/logout', requireAuth, (req: AuthRequest, res: Response) => {
+authRouter.post('/logout', requireAuth, async (req: AuthRequest, res: Response) => {
   const db = getDb();
   const nowIso = new Date().toISOString();
+  await invalidateSessionCacheById(req.user!.sessionId);
   db.prepare('UPDATE sessions SET revoked_at = ? WHERE id = ?').run(nowIso, req.user!.sessionId);
   if (req.user!.deviceId) {
     db.prepare('UPDATE devices SET revoked_at = ? WHERE id = ?').run(nowIso, req.user!.deviceId);
@@ -553,30 +710,33 @@ authRouter.get('/sessions', requireAuth, (req: AuthRequest, res: Response) => {
   });
 });
 
-authRouter.delete('/sessions/:id', requireAuth, (req: AuthRequest, res: Response) => {
+authRouter.delete('/sessions/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   const db = getDb();
   const nowIso = new Date().toISOString();
+  const targetSessionId = String(req.params.id);
   const result = db
     .prepare('UPDATE sessions SET revoked_at = ? WHERE id = ? AND user_id = ?')
-    .run(nowIso, String(req.params.id), req.user!.id);
+    .run(nowIso, targetSessionId, req.user!.id);
 
   if (result.changes === 0) {
     res.status(404).json({ error: 'Session not found' });
     return;
   }
+  await invalidateSessionCacheById(targetSessionId);
   writeAuditLog({
     actorId: req.user!.id,
     action: 'auth.session_revoked',
     targetType: 'session',
-    targetId: String(req.params.id),
+    targetId: targetSessionId,
     ipAddress: req.ip,
   });
   res.json({ ok: true });
 });
 
-authRouter.post('/sessions/revoke-all', requireAuth, (req: AuthRequest, res: Response) => {
+authRouter.post('/sessions/revoke-all', requireAuth, async (req: AuthRequest, res: Response) => {
   const db = getDb();
   const nowIso = new Date().toISOString();
+  await invalidateSessionCachesForUser(req.user!.id, req.user!.sessionId);
   db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND id != ?').run(
     nowIso,
     req.user!.id,
@@ -700,10 +860,12 @@ authRouter.post('/qr-link/:id/approve', requireAuth, (req: AuthRequest, res: Res
   res.json({ ok: true, deviceId: session.deviceId });
 });
 
-authRouter.post('/account/delete', requireAuth, (req: AuthRequest, res: Response) => {
+authRouter.post('/account/delete', requireAuth, async (req: AuthRequest, res: Response) => {
   const db = getDb();
   const nowIso = new Date().toISOString();
   const recoveryCode = generateNumericOtp(6);
+
+  await invalidateSessionCachesForUser(req.user!.id);
 
   db.exec('BEGIN IMMEDIATE');
   try {

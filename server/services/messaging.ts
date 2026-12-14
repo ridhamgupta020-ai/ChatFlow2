@@ -1,5 +1,11 @@
 import crypto from 'node:crypto';
 import { getDb, nextMessageSeq } from '../db/database.ts';
+import {
+  getMessageIdempotencyRedis,
+  invalidateConversationCaches,
+  setMessageIdempotencyRedis,
+  setTypingIndicatorRedis,
+} from '../lib/redis.ts';
 import { isBlockedBetween } from './privacy.ts';
 import { emitToUsers } from '../ws/bus.ts';
 
@@ -373,9 +379,47 @@ export function sendMessage(input: SendMessageInput): { message: MessageDTO; ded
       lastMessage: dto,
       lastMessageAt: nowIso,
     });
+    void invalidateConversationCaches(memberIds);
+    void setTypingIndicatorRedis({
+      conversationId: input.conversationId,
+      userId: input.senderId,
+      username: dto.senderUsername ?? 'user',
+      activity: 'typing',
+      active: false,
+    });
   }
 
   return { message: dto, deduplicated: false };
+}
+
+export async function sendMessageWithIdempotency(
+  input: SendMessageInput,
+): Promise<{ message: MessageDTO; deduplicated: boolean }> {
+  if (input.conversationId && input.senderId && input.clientMessageId) {
+    const cachedMsgId = await getMessageIdempotencyRedis(
+      input.conversationId,
+      input.senderId,
+      input.clientMessageId,
+    );
+    if (cachedMsgId) {
+      assertConversationMember(input.conversationId, input.senderId);
+      const cachedDto = hydrateMessage(cachedMsgId, input.senderId);
+      if (cachedDto) {
+        return { message: cachedDto, deduplicated: true };
+      }
+    }
+  }
+
+  const result = sendMessage(input);
+  if (input.conversationId && input.senderId && input.clientMessageId && result.message?.id) {
+    void setMessageIdempotencyRedis(
+      input.conversationId,
+      input.senderId,
+      input.clientMessageId,
+      result.message.id,
+    );
+  }
+  return result;
 }
 
 export function getPaginatedMessages(params: {
@@ -559,6 +603,7 @@ export function markConversationRead(conversationId: string, readerUserId: strin
   }
 
   const memberIds = getConversationMemberIds(conversationId);
+  void invalidateConversationCaches([readerUserId]);
   emitToUsers(memberIds, 'message.read', {
     conversationId,
     readerUserId,
@@ -602,6 +647,7 @@ export function editMessage(messageId: string, editorUserId: string, newContent:
 
   const dto = hydrateMessage(messageId, editorUserId)!;
   const memberIds = getConversationMemberIds(msg.conversation_id);
+  void invalidateConversationCaches(memberIds);
   emitToUsers(memberIds, 'message.updated', dto);
   return dto;
 }
@@ -631,6 +677,7 @@ export function deleteMessage(
     ).run(nowIso, messageId);
 
     const memberIds = getConversationMemberIds(msg.conversation_id);
+    void invalidateConversationCaches(memberIds);
     emitToUsers(memberIds, 'message.deleted', {
       conversationId: msg.conversation_id,
       messageId,
@@ -642,6 +689,7 @@ export function deleteMessage(
        VALUES (?, ?, ?, ?)
        ON CONFLICT (message_id, user_id) DO NOTHING`,
     ).run(crypto.randomUUID(), messageId, userId, nowIso);
+    void invalidateConversationCaches([userId]);
     emitToUsers([userId], 'message.deleted', {
       conversationId: msg.conversation_id,
       messageId,

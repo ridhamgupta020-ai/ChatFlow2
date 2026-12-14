@@ -5,6 +5,13 @@ import { Router, type Response } from 'express';
 import multer from 'multer';
 import { getDb } from '../db/database.ts';
 import { isAllowedMimeType, validateFileMagicBytes } from '../lib/crypto.ts';
+import {
+  getCachedUserProfile,
+  getUserPresenceRedis,
+  invalidateConversationCaches,
+  invalidateUserProfileCache,
+  setCachedUserProfile,
+} from '../lib/redis.ts';
 import { requireAuth, writeAuditLog, type AuthRequest } from '../middleware/auth.ts';
 import { getSanitizedUserProfile } from '../services/privacy.ts';
 import { emitToUsers } from '../ws/bus.ts';
@@ -56,12 +63,29 @@ usersRouter.get('/users/qr/:token', (req: AuthRequest, res: Response) => {
   res.json({ user: profile });
 });
 
-usersRouter.get('/users/:id', (req: AuthRequest, res: Response) => {
-  const profile = getSanitizedUserProfile(String(req.params.id), req.user!.id);
+usersRouter.get('/users/:id', async (req: AuthRequest, res: Response) => {
+  const targetId = String(req.params.id);
+  const profile =
+    targetId === req.user!.id
+      ? ((await getCachedUserProfile<ReturnType<typeof getSanitizedUserProfile>>(targetId)) ??
+          getSanitizedUserProfile(targetId, req.user!.id))
+      : getSanitizedUserProfile(targetId, req.user!.id);
+
   if (!profile) {
     res.status(404).json({ error: 'User not found' });
     return;
   }
+
+  if (targetId === req.user!.id) {
+    void setCachedUserProfile(targetId, profile);
+  } else if (profile.isOnline || profile.lastSeenAt !== null) {
+    const redisPresence = await getUserPresenceRedis(targetId);
+    if (redisPresence?.isOnline) {
+      profile.isOnline = true;
+      profile.lastSeenAt = redisPresence.lastSeenAt;
+    }
+  }
+
   res.json({ user: profile });
 });
 
@@ -112,6 +136,8 @@ usersRouter.patch('/users/me/profile', (req: AuthRequest, res: Response) => {
     );
   }
 
+  void invalidateUserProfileCache(req.user!.id);
+  void invalidateConversationCaches([req.user!.id]);
   res.json({ user: getSanitizedUserProfile(req.user!.id, req.user!.id) });
 });
 
@@ -142,6 +168,7 @@ usersRouter.post('/users/me/avatar', upload.single('avatar'), (req: AuthRequest,
     .prepare('UPDATE user_profiles SET avatar_url = ?, updated_at = ? WHERE user_id = ?')
     .run(avatarUrl, new Date().toISOString(), req.user!.id);
 
+  void invalidateUserProfileCache(req.user!.id);
   res.json({ avatarUrl });
 });
 
@@ -412,6 +439,7 @@ usersRouter.patch('/settings', (req: AuthRequest, res: Response) => {
     req.user!.id,
   );
 
+  void invalidateUserProfileCache(req.user!.id);
   res.json({
     settings: {
       theme,

@@ -6,7 +6,13 @@ import { Router, type Response } from 'express';
 import multer from 'multer';
 import { getDb } from '../db/database.ts';
 import { isAllowedMimeType, validateFileMagicBytes } from '../lib/crypto.ts';
-import { requireAdmin, requireAuth, writeAuditLog, type AuthRequest } from '../middleware/auth.ts';
+import {
+  invalidateSessionCachesForUser,
+  requireAdmin,
+  requireAuth,
+  writeAuditLog,
+  type AuthRequest,
+} from '../middleware/auth.ts';
 import { assertConversationMember, getConversationMemberIds } from '../services/messaging.ts';
 import { getSanitizedUserProfile, isBlockedBetween, isContactOf } from '../services/privacy.ts';
 import { emitToUsers, getActiveWsConnectionCount } from '../ws/bus.ts';
@@ -639,13 +645,14 @@ socialRouter.get('/admin/users', requireAdmin, (_req: AuthRequest, res: Response
   });
 });
 
-socialRouter.post('/admin/users/:id/suspend', requireAdmin, (req: AuthRequest, res: Response) => {
+socialRouter.post('/admin/users/:id/suspend', requireAdmin, async (req: AuthRequest, res: Response) => {
   const targetId = String(req.params.id);
   if (targetId === req.user!.id) {
     res.status(400).json({ error: 'Cannot suspend yourself' });
     return;
   }
   const nowIso = new Date().toISOString();
+  await invalidateSessionCachesForUser(targetId);
   getDb().prepare('UPDATE users SET is_suspended = 1, updated_at = ? WHERE id = ?').run(nowIso, targetId);
   getDb().prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ?').run(nowIso, targetId);
   writeAuditLog({

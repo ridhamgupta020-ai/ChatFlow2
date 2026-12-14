@@ -34,7 +34,8 @@ import {
   clearAllOfflinePrivateData,
   loadCachedConversations,
 } from './lib/offlineStore';
-import { getSupabaseClient } from './lib/supabase';
+import { signOutGoogle } from './lib/googleAuth';
+import { getSupabaseClient, initSupabaseClient } from './lib/supabase';
 import { wsClient } from './lib/wsClient';
 import { useChatStore, type NavSection } from './store/useChatStore';
 import type { AuthUser, ConversationSummary } from './types/chatflow';
@@ -73,6 +74,8 @@ function ChatFlowShell() {
   } = useChatStore();
 
   const [loadingConvs, setLoadingConvs] = useState(false);
+  const isOAuthCallback =
+    typeof window !== 'undefined' && window.location.pathname === '/auth/supabase-callback';
 
   // Sync dark mode class with user/system preference
   useEffect(() => {
@@ -95,8 +98,87 @@ function ChatFlowShell() {
       size === 'small' ? '14px' : size === 'large' ? '17px' : '15.5px';
   }, [user?.settings?.fontSize]);
 
-  // Bootstrap authenticated session via HttpOnly cookie or Supabase OAuth redirect
+  // Handle Supabase OAuth callback page (/auth/supabase-callback)
   useEffect(() => {
+    if (!isOAuthCallback) return;
+    let cancelled = false;
+
+    const finishCallback = async () => {
+      try {
+        const supa = await initSupabaseClient();
+        if (!supa) throw new Error('Supabase client unavailable');
+
+        const params = new URLSearchParams(window.location.search);
+        const oauthError = params.get('error_description') || params.get('error');
+        if (oauthError) {
+          if (window.opener) {
+            window.opener.postMessage(
+              { type: 'CHATFLOW_SUPABASE_OAUTH', error: oauthError },
+              window.location.origin,
+            );
+            window.close();
+          }
+          return;
+        }
+
+        const code = params.get('code');
+        let accessToken: string | null = null;
+        if (code) {
+          const { data, error } = await supa.auth.exchangeCodeForSession(code);
+          if (error) throw error;
+          accessToken = data.session?.access_token ?? null;
+        } else {
+          const { data } = await supa.auth.getSession();
+          accessToken = data.session?.access_token ?? null;
+        }
+
+        if (window.opener) {
+          window.opener.postMessage(
+            { type: 'CHATFLOW_SUPABASE_OAUTH', accessToken },
+            window.location.origin,
+          );
+          window.close();
+          return;
+        }
+
+        if (accessToken && !cancelled) {
+          const ex = await apiFetch<{ accessToken: string; user: AuthUser }>(
+            '/api/v1/auth/supabase-exchange',
+            {
+              method: 'POST',
+              body: JSON.stringify({ supabaseAccessToken: accessToken }),
+            },
+          );
+          setInMemoryToken(ex.accessToken);
+          setUser(ex.user);
+          wsClient.connect();
+          window.history.replaceState({}, '', '/');
+        }
+      } catch (err) {
+        if (window.opener) {
+          window.opener.postMessage(
+            {
+              type: 'CHATFLOW_SUPABASE_OAUTH',
+              error: err instanceof Error ? err.message : 'Google Sign-In callback failed',
+            },
+            window.location.origin,
+          );
+          window.close();
+        }
+      } finally {
+        if (!cancelled) setAuthChecked(true);
+      }
+    };
+
+    void finishCallback();
+    return () => {
+      cancelled = true;
+    };
+  }, [isOAuthCallback, setAuthChecked, setUser]);
+
+  // Bootstrap authenticated session via HttpOnly cookie or Supabase OAuth session
+  useEffect(() => {
+    if (isOAuthCallback) return;
     let cancelled = false;
 
     const bootstrap = async () => {
@@ -107,8 +189,7 @@ function ChatFlowShell() {
           wsClient.connect();
         }
       } catch {
-        // If not authenticated via cookie, check Supabase OAuth redirect session
-        const supa = getSupabaseClient();
+        const supa = await initSupabaseClient();
         if (supa) {
           try {
             const { data } = await supa.auth.getSession();
@@ -139,7 +220,7 @@ function ChatFlowShell() {
     return () => {
       cancelled = true;
     };
-  }, [setAuthChecked, setUser]);
+  }, [isOAuthCallback, setAuthChecked, setUser]);
 
   // Load conversations once authenticated
   useEffect(() => {
@@ -231,6 +312,7 @@ function ChatFlowShell() {
     } catch {
       // continue local cleanup
     }
+    await signOutGoogle();
     const supa = getSupabaseClient();
     if (supa) {
       void supa.auth.signOut().catch(() => {});

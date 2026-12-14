@@ -9,6 +9,8 @@ services:
       - CHATFLOW_DB_PATH=/app/data/chatflow.db
       - SUPABASE_URL=${SUPABASE_URL:-}
       - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
+      - UPSTASH_REDIS_REST_URL=${UPSTASH_REDIS_REST_URL:-}
+      - UPSTASH_REDIS_REST_TOKEN=${UPSTASH_REDIS_REST_TOKEN:-}
       - REDIS_URL=redis://redis:6379
       - STUN_URL=stun:stun.l.google.com:19302
       - TURN_URL=${TURN_URL:-turn:coturn:3478}

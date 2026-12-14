@@ -2,6 +2,11 @@ import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { getDb } from '../db/database.ts';
 import { hashToken } from '../lib/crypto.ts';
+import {
+  getCachedSessionUser,
+  invalidateCachedSession,
+  setCachedSessionUser,
+} from '../lib/redis.ts';
 
 export interface AuthenticatedUser {
   id: string;
@@ -86,6 +91,49 @@ export function authenticateSessionToken(rawToken: string | undefined | null): A
   };
 }
 
+export async function authenticateSessionTokenAsync(
+  rawToken: string | undefined | null,
+): Promise<AuthenticatedUser | null> {
+  if (!rawToken || rawToken.length < 16) {
+    return null;
+  }
+  const tokenHash = hashToken(rawToken);
+  const cached = await getCachedSessionUser(tokenHash);
+  if (cached) {
+    return cached;
+  }
+
+  const user = authenticateSessionToken(rawToken);
+  if (user) {
+    await setCachedSessionUser(tokenHash, user);
+  }
+  return user;
+}
+
+export async function invalidateSessionCacheById(sessionId: string): Promise<void> {
+  const row = getDb()
+    .prepare('SELECT token_hash FROM sessions WHERE id = ?')
+    .get(sessionId) as { token_hash: string } | undefined;
+  if (row?.token_hash) {
+    await invalidateCachedSession(row.token_hash);
+  }
+}
+
+export async function invalidateSessionCachesForUser(
+  userId: string,
+  exceptSessionId?: string,
+): Promise<void> {
+  const rows = exceptSessionId
+    ? (getDb()
+        .prepare('SELECT token_hash FROM sessions WHERE user_id = ? AND id != ?')
+        .all(userId, exceptSessionId) as Array<{ token_hash: string }>)
+    : (getDb()
+        .prepare('SELECT token_hash FROM sessions WHERE user_id = ?')
+        .all(userId) as Array<{ token_hash: string }>);
+
+  await Promise.all(rows.map((r) => invalidateCachedSession(r.token_hash)));
+}
+
 export function extractTokenFromRequest(req: Request): { token: string | null; viaCookie: boolean } {
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
@@ -136,14 +184,19 @@ export function requireAuth(req: AuthRequest, res: Response, next: NextFunction)
     }
   }
 
-  const user = authenticateSessionToken(token);
-  if (!user) {
-    res.status(401).json({ error: 'Invalid or expired session' });
-    return;
-  }
-
-  req.user = user;
-  next();
+  authenticateSessionTokenAsync(token)
+    .then((user) => {
+      if (!user) {
+        res.status(401).json({ error: 'Invalid or expired session' });
+        return;
+      }
+      req.user = user;
+      next();
+    })
+    .catch((err) => {
+      console.error('Auth verification error:', err);
+      res.status(500).json({ error: 'Authentication error' });
+    });
 }
 
 export function requireAdmin(req: AuthRequest, res: Response, next: NextFunction): void {

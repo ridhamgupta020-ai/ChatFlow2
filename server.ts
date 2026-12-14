@@ -4,6 +4,7 @@ import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { getDb, initDatabase } from './server/db/database.ts';
 import { isSupabaseConfigured } from './server/db/supabaseClient.ts';
+import { invalidateConversationCaches, pingRedis } from './server/lib/redis.ts';
 import authRouter from './server/routes/auth.ts';
 import conversationsRouter from './server/routes/conversations.ts';
 import messagesRouter from './server/routes/messages.ts';
@@ -65,11 +66,19 @@ export function createApp() {
   app.use(express.json({ limit: '4mb' }));
 
   // Health & OpenAPI Spec
-  app.get('/api/v1/health', (_req, res) => {
+  app.get('/api/v1/health', async (_req, res) => {
+    const redisHealth = await pingRedis();
     res.json({
       status: 'ok',
       service: 'ChatFlow',
       supabaseConnected: isSupabaseConfigured(),
+      redis: {
+        provider: redisHealth.provider,
+        configured: redisHealth.configured,
+        connected: redisHealth.connected,
+        status: redisHealth.status,
+        latencyMs: redisHealth.latencyMs,
+      },
       activeWsConnections: getActiveWsConnectionCount(),
       timestamp: new Date().toISOString(),
     });
@@ -152,6 +161,7 @@ function startBackgroundWorkers() {
         const dto = hydrateMessage(m.id, m.sender_id);
         if (dto) {
           const members = getConversationMemberIds(m.conversation_id);
+          void invalidateConversationCaches(members);
           emitToUsers(members, 'message.created', dto);
           emitToUsers(members, 'conversation.updated', { conversationId: m.conversation_id, lastMessage: dto });
         }

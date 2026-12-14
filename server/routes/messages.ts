@@ -6,7 +6,8 @@ import multer from 'multer';
 import { getDb } from '../db/database.ts';
 import { isSupabaseConfigured, uploadToSupabaseStorage } from '../db/supabaseClient.ts';
 import { isAllowedMimeType, isSafePublicHttpUrl, validateFileMagicBytes } from '../lib/crypto.ts';
-import { createRateLimiter, requireAuth, type AuthRequest } from '../middleware/auth.ts';
+import { createDistributedRateLimiter } from '../lib/ratelimit.ts';
+import { requireAuth, type AuthRequest } from '../middleware/auth.ts';
 import {
   acknowledgeDelivery,
   assertConversationMember,
@@ -16,7 +17,7 @@ import {
   getPaginatedMessages,
   hydrateMessage,
   markConversationRead,
-  sendMessage,
+  sendMessageWithIdempotency,
   ServiceError,
   toggleReaction,
   votePoll,
@@ -25,7 +26,18 @@ import { emitToUsers } from '../ws/bus.ts';
 
 const messagesRouter = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
-const sendLimiter = createRateLimiter({ windowMs: 10_000, maxRequests: 40, keyPrefix: 'msg' });
+const sendLimiter = createDistributedRateLimiter({
+  prefix: 'msg',
+  maxRequests: 40,
+  window: '10 s',
+  windowMs: 10_000,
+});
+const uploadLimiter = createDistributedRateLimiter({
+  prefix: 'upload',
+  maxRequests: 20,
+  window: '1 m',
+  windowMs: 60_000,
+});
 
 messagesRouter.use(requireAuth);
 
@@ -80,7 +92,7 @@ messagesRouter.get('/messages/sync', (req: AuthRequest, res: Response) => {
   res.json({ messages });
 });
 
-messagesRouter.post('/messages', sendLimiter, (req: AuthRequest, res: Response) => {
+messagesRouter.post('/messages', sendLimiter, async (req: AuthRequest, res: Response) => {
   try {
     const {
       conversationId,
@@ -95,7 +107,7 @@ messagesRouter.post('/messages', sendLimiter, (req: AuthRequest, res: Response) 
       attachmentIds,
     } = req.body ?? {};
 
-    const result = sendMessage({
+    const result = await sendMessageWithIdempotency({
       conversationId: String(conversationId ?? ''),
       senderId: req.user!.id,
       clientMessageId: String(clientMessageId ?? crypto.randomUUID()),
@@ -317,7 +329,7 @@ messagesRouter.post('/messages/link-preview', async (req: AuthRequest, res: Resp
 });
 
 // Attachments Upload & Authenticated Streaming
-messagesRouter.post('/attachments/upload', upload.single('file'), async (req: AuthRequest, res: Response) => {
+messagesRouter.post('/attachments/upload', uploadLimiter, upload.single('file'), async (req: AuthRequest, res: Response) => {
   const file = req.file;
   const conversationId = String(req.body?.conversationId ?? '');
   if (!file) {
@@ -409,7 +421,7 @@ messagesRouter.post('/attachments/upload', upload.single('file'), async (req: Au
 });
 
 // Helper route: attach pending uploads when sending message with attachmentIds
-messagesRouter.post('/messages/with-attachments', sendLimiter, (req: AuthRequest, res: Response) => {
+messagesRouter.post('/messages/with-attachments', sendLimiter, async (req: AuthRequest, res: Response) => {
   try {
     const {
       conversationId,
@@ -427,7 +439,7 @@ messagesRouter.post('/messages/with-attachments', sendLimiter, (req: AuthRequest
     const ids: string[] = Array.isArray(attachmentIds) ? attachmentIds.map(String) : [];
 
     // First send the message cleanly
-    const result = sendMessage({
+    const result = await sendMessageWithIdempotency({
       conversationId: String(conversationId ?? ''),
       senderId: req.user!.id,
       clientMessageId: String(clientMessageId ?? crypto.randomUUID()),

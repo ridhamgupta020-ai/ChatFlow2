@@ -2,13 +2,20 @@ import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, WebSocket } from 'ws';
 import { getDb } from '../db/database.ts';
-import { authenticateSessionToken, parseCookies, SESSION_COOKIE_NAME, type AuthenticatedUser } from '../middleware/auth.ts';
+import { checkWsMessageRateLimit, checkWsTypingRateLimit } from '../lib/ratelimit.ts';
+import { setTypingIndicatorRedis, setUserPresenceRedis } from '../lib/redis.ts';
+import {
+  authenticateSessionTokenAsync,
+  parseCookies,
+  SESSION_COOKIE_NAME,
+  type AuthenticatedUser,
+} from '../middleware/auth.ts';
 import {
   acknowledgeDelivery,
   assertConversationMember,
   getConversationMemberIds,
   markConversationRead,
-  sendMessage,
+  sendMessageWithIdempotency,
   toggleReaction,
 } from '../services/messaging.ts';
 import { emitToUsers, registerWsHub, type WsEnvelope } from './bus.ts';
@@ -59,6 +66,7 @@ function setUserOnlineState(userId: string, isOnline: boolean): void {
     nowIso,
     userId,
   );
+  void setUserPresenceRedis(userId, isOnline);
   broadcastPresence(userId, isOnline, nowIso);
 }
 
@@ -96,17 +104,25 @@ export function setupWebSocketServer(httpServer: {
     const queryToken = reqUrl.searchParams.get('token');
     const cookies = parseCookies(req.headers.cookie);
     const token = queryToken || cookies[SESSION_COOKIE_NAME];
-    const user = authenticateSessionToken(token);
 
-    if (!user) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-      socket.destroy();
-      return;
-    }
-
-    wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit('connection', ws, req, user);
-    });
+    authenticateSessionTokenAsync(token)
+      .then((user) => {
+        if (socket.destroyed) return;
+        if (!user) {
+          socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          wss.emit('connection', ws, req, user);
+        });
+      })
+      .catch(() => {
+        if (!socket.destroyed) {
+          socket.write('HTTP/1.1 500 Internal Server Error\r\n\r\n');
+          socket.destroy();
+        }
+      });
   });
 
   wss.on('connection', (ws: WebSocket, _req: IncomingMessage, user: AuthenticatedUser) => {
@@ -149,7 +165,7 @@ export function setupWebSocketServer(httpServer: {
       } satisfies WsEnvelope),
     );
 
-    ws.on('message', (raw) => {
+    ws.on('message', async (raw) => {
       conn.lastHeartbeatAt = Date.now();
       let parsed: { type?: string; payload?: Record<string, unknown>; requestId?: string };
       try {
@@ -163,6 +179,7 @@ export function setupWebSocketServer(httpServer: {
 
       try {
         if (type === 'ping' || type === 'presence.heartbeat') {
+          void setUserPresenceRedis(user.id, true);
           ws.send(
             JSON.stringify({
               v: 1,
@@ -175,11 +192,25 @@ export function setupWebSocketServer(httpServer: {
         }
 
         if (type === 'message.send') {
+          const rl = await checkWsMessageRateLimit(user.id);
+          if (!rl.success) {
+            ws.send(
+              JSON.stringify({
+                v: 1,
+                type: 'error',
+                requestId: parsed.requestId,
+                payload: { message: 'Message rate limit exceeded. Please slow down.' },
+                timestamp: new Date().toISOString(),
+              }),
+            );
+            return;
+          }
+
           const conversationId = String(payload.conversationId ?? '');
           const clientMessageId = String(payload.clientMessageId ?? '');
           const msgType = String(payload.type ?? 'text');
           const content = String(payload.content ?? '');
-          const result = sendMessage({
+          const result = await sendMessageWithIdempotency({
             conversationId,
             senderId: user.id,
             clientMessageId,
@@ -232,9 +263,19 @@ export function setupWebSocketServer(httpServer: {
           type === 'recording.started' ||
           type === 'recording.stopped'
         ) {
+          const rl = await checkWsTypingRateLimit(user.id);
+          if (!rl.success) return;
+
           const conversationId = String(payload.conversationId ?? '');
           if (!conversationId) return;
           assertConversationMember(conversationId, user.id);
+          void setTypingIndicatorRedis({
+            conversationId,
+            userId: user.id,
+            username: user.username,
+            activity: type.startsWith('recording') ? 'recording' : 'typing',
+            active: type.endsWith('.started'),
+          });
           const memberIds = getConversationMemberIds(conversationId).filter((id) => id !== user.id);
           emitToUsers(memberIds, type, {
             conversationId,

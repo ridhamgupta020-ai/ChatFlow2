@@ -2,6 +2,12 @@ import crypto from 'node:crypto';
 import { Router, type Response } from 'express';
 import { getDb } from '../db/database.ts';
 import { generateOpaqueToken, hashSecret, verifySecret } from '../lib/crypto.ts';
+import {
+  getCachedConversationList,
+  getConversationTypingRedis,
+  invalidateConversationCaches,
+  setCachedConversationList,
+} from '../lib/redis.ts';
 import { requireAuth, type AuthRequest } from '../middleware/auth.ts';
 import { assertConversationMember, getConversationMemberIds, hydrateMessage } from '../services/messaging.ts';
 import { canAddUserToGroup, getSanitizedUserProfile, isBlockedBetween } from '../services/privacy.ts';
@@ -107,7 +113,13 @@ function buildConversationSummary(conversationId: string, viewerUserId: string) 
   };
 }
 
-conversationsRouter.get('/conversations', (req: AuthRequest, res: Response) => {
+conversationsRouter.get('/conversations', async (req: AuthRequest, res: Response) => {
+  const cached = await getCachedConversationList(req.user!.id);
+  if (cached) {
+    res.json({ conversations: cached });
+    return;
+  }
+
   const db = getDb();
   const rows = db
     .prepare(
@@ -123,7 +135,15 @@ conversationsRouter.get('/conversations', (req: AuthRequest, res: Response) => {
     .map((r) => buildConversationSummary(r.conversation_id, req.user!.id))
     .filter((c): c is NonNullable<typeof c> => c !== null);
 
+  await setCachedConversationList(req.user!.id, conversations);
   res.json({ conversations });
+});
+
+conversationsRouter.get('/conversations/:id/typing', async (req: AuthRequest, res: Response) => {
+  const convId = String(req.params.id);
+  assertConversationMember(convId, req.user!.id);
+  const typing = await getConversationTypingRedis(convId);
+  res.json({ typing: typing.filter((t) => t.userId !== req.user!.id) });
 });
 
 conversationsRouter.post('/conversations/direct', (req: AuthRequest, res: Response) => {
@@ -206,6 +226,7 @@ conversationsRouter.post('/conversations/direct', (req: AuthRequest, res: Respon
   }
 
   const summary = buildConversationSummary(convId, req.user!.id);
+  void invalidateConversationCaches([req.user!.id, targetUserId]);
   emitToUsers([targetUserId], 'conversation.updated', { conversationId: convId });
   res.status(201).json({ conversation: summary });
 });
@@ -257,6 +278,7 @@ conversationsRouter.patch('/conversations/:id/preferences', (req: AuthRequest, r
      WHERE conversation_id = ? AND user_id = ?`,
   ).run(isPinned, isArchived, isMuted, isLocked, lockPinHash, folder, draftText, convId, req.user!.id);
 
+  void invalidateConversationCaches([req.user!.id]);
   res.json({ conversation: buildConversationSummary(convId, req.user!.id) });
 });
 
@@ -287,7 +309,9 @@ conversationsRouter.patch('/conversations/:id/disappearing', (req: AuthRequest, 
     .prepare('UPDATE conversations SET disappearing_seconds = ?, updated_at = ? WHERE id = ?')
     .run(seconds, new Date().toISOString(), convId);
 
-  emitToUsers(getConversationMemberIds(convId), 'conversation.updated', {
+  const members = getConversationMemberIds(convId);
+  void invalidateConversationCaches(members);
+  emitToUsers(members, 'conversation.updated', {
     conversationId: convId,
     disappearingSeconds: seconds,
   });
@@ -400,7 +424,9 @@ conversationsRouter.post('/groups', (req: AuthRequest, res: Response) => {
     throw err;
   }
 
-  emitToUsers([req.user!.id, ...allowedIds], 'group.updated', { conversationId: convId });
+  const allGroupMembers = [req.user!.id, ...allowedIds];
+  void invalidateConversationCaches(allGroupMembers);
+  emitToUsers(allGroupMembers, 'group.updated', { conversationId: convId });
   res.status(201).json({
     conversation: buildConversationSummary(convId, req.user!.id),
     skippedPrivacyCount: requestedIds.length - allowedIds.length,
@@ -511,7 +537,9 @@ conversationsRouter.post('/groups/:id/members', (req: AuthRequest, res: Response
     )
     .run(crypto.randomUUID(), convId, String(userId), new Date().toISOString());
 
-  emitToUsers(getConversationMemberIds(convId), 'group.updated', { conversationId: convId });
+  const members = getConversationMemberIds(convId);
+  void invalidateConversationCaches(members);
+  emitToUsers(members, 'group.updated', { conversationId: convId });
   res.status(201).json({ ok: true });
 });
 
@@ -566,6 +594,7 @@ conversationsRouter.delete('/groups/:id/members/:userId', (req: AuthRequest, res
 
   const currentMembers = getConversationMemberIds(convId);
   db.prepare('DELETE FROM conversation_members WHERE conversation_id = ? AND user_id = ?').run(convId, targetUserId);
+  void invalidateConversationCaches(currentMembers);
   emitToUsers(currentMembers, 'group.updated', { conversationId: convId });
   res.json({ ok: true });
 });
@@ -672,7 +701,9 @@ conversationsRouter.post('/groups/join/:inviteCode', (req: AuthRequest, res: Res
      ON CONFLICT (conversation_id, user_id) DO NOTHING`,
   ).run(crypto.randomUUID(), invite.conversation_id, req.user!.id, nowIso);
 
-  emitToUsers(getConversationMemberIds(invite.conversation_id), 'group.updated', {
+  const members = getConversationMemberIds(invite.conversation_id);
+  void invalidateConversationCaches(members);
+  emitToUsers(members, 'group.updated', {
     conversationId: invite.conversation_id,
   });
   res.json({
@@ -928,6 +959,7 @@ conversationsRouter.post('/channels', (req: AuthRequest, res: Response) => {
     throw err;
   }
 
+  void invalidateConversationCaches([req.user!.id]);
   res.status(201).json({ channelId, conversationId: convId });
 });
 
@@ -952,6 +984,7 @@ conversationsRouter.post('/channels/:id/follow', (req: AuthRequest, res: Respons
      VALUES (?, ?, ?, 'subscriber', 'channels', ?) ON CONFLICT (conversation_id, user_id) DO NOTHING`,
   ).run(crypto.randomUUID(), ch.conversation_id, req.user!.id, nowIso);
 
+  void invalidateConversationCaches([req.user!.id]);
   res.json({ following: true, conversationId: ch.conversation_id });
 });
 
@@ -974,6 +1007,7 @@ conversationsRouter.delete('/channels/:id/follow', (req: AuthRequest, res: Respo
     ch.conversation_id,
     req.user!.id,
   );
+  void invalidateConversationCaches([req.user!.id]);
   res.json({ following: false });
 });
 
