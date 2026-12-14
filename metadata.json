@@ -1,0 +1,6 @@
+{
+  "name": "ChatFlow",
+  "description": "Connect. Communicate. Stay Close. A production-ready real-time messaging, voice/video calling, communities, and status platform.",
+  "requestFramePermissions": ["camera", "microphone", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

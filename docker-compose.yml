@@ -1,0 +1,58 @@
+services:
+  chatflow:
+    build: .
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - CHATFLOW_DB_PATH=/app/data/chatflow.db
+      - SUPABASE_URL=${SUPABASE_URL:-}
+      - SUPABASE_SERVICE_ROLE_KEY=${SUPABASE_SERVICE_ROLE_KEY:-}
+      - REDIS_URL=redis://redis:6379
+      - STUN_URL=stun:stun.l.google.com:19302
+      - TURN_URL=${TURN_URL:-turn:coturn:3478}
+      - TURN_USERNAME=${TURN_USERNAME:-chatflow}
+      - TURN_CREDENTIAL=${TURN_CREDENTIAL:-change-me-in-prod}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    volumes:
+      - chatflow_data:/app/data
+    depends_on:
+      - redis
+      - postgres
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      - POSTGRES_DB=chatflow
+      - POSTGRES_USER=chatflow
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-chatflow_dev_password}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./supabase/migrations:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "5432:5432"
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+
+  coturn:
+    image: coturn/coturn:4.6-alpine
+    network_mode: host
+    command:
+      - "-n"
+      - "--log-file=stdout"
+      - "--lt-cred-mech"
+      - "--fingerprint"
+      - "--realm=chatflow.local"
+      - "--user=${TURN_USERNAME:-chatflow}:${TURN_CREDENTIAL:-change-me-in-prod}"
+      - "--listening-port=3478"
+
+volumes:
+  chatflow_data:
+  postgres_data:
+  redis_data:
