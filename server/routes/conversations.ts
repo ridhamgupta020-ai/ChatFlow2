@@ -166,6 +166,29 @@ conversationsRouter.post('/conversations/direct', (req: AuthRequest, res: Respon
       res.json({ conversation: buildConversationSummary(selfConv.id, req.user!.id) });
       return;
     }
+
+    const nowIso = new Date().toISOString();
+    const selfConvId = crypto.randomUUID();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare(
+        `INSERT INTO conversations (id, type, title, description, created_by, created_at, updated_at)
+         VALUES (?, 'self', 'Saved Notes', 'Personal notes, links, and reminders', ?, ?, ?)`,
+      ).run(selfConvId, req.user!.id, nowIso, nowIso);
+
+      db.prepare(
+        `INSERT INTO conversation_members (id, conversation_id, user_id, role, folder, joined_at)
+         VALUES (?, ?, ?, 'owner', 'personal', ?)`,
+      ).run(crypto.randomUUID(), selfConvId, req.user!.id, nowIso);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+
+    void invalidateConversationCaches([req.user!.id]);
+    res.status(201).json({ conversation: buildConversationSummary(selfConvId, req.user!.id) });
+    return;
   }
 
   const targetExists = db
@@ -182,43 +205,44 @@ conversationsRouter.post('/conversations/direct', (req: AuthRequest, res: Respon
     return;
   }
 
-  // Find existing direct chat between these two users
-  const existing = db
-    .prepare(
-      `SELECT c.id FROM conversations c
-       INNER JOIN conversation_members m1 ON m1.conversation_id = c.id AND m1.user_id = ?
-       INNER JOIN conversation_members m2 ON m2.conversation_id = c.id AND m2.user_id = ?
-       WHERE c.type = 'direct'
-       LIMIT 1`,
-    )
-    .get(req.user!.id, targetUserId) as { id: string } | undefined;
-
-  if (existing) {
-    res.json({ conversation: buildConversationSummary(existing.id, req.user!.id) });
-    return;
-  }
-
+  // Atomically check for existing direct chat and create only if absent
   const nowIso = new Date().toISOString();
-  const convId = crypto.randomUUID();
-
-  // Apply default disappearing timer from creator's settings
   const settings = db
     .prepare('SELECT disappearing_default_seconds FROM user_settings WHERE user_id = ?')
     .get(req.user!.id) as { disappearing_default_seconds: number } | undefined;
 
+  let convId: string;
+  let created = false;
+
   db.exec('BEGIN IMMEDIATE');
   try {
-    db.prepare(
-      `INSERT INTO conversations (id, type, created_by, disappearing_seconds, created_at, updated_at)
-       VALUES (?, 'direct', ?, ?, ?, ?)`,
-    ).run(convId, req.user!.id, settings?.disappearing_default_seconds ?? 0, nowIso, nowIso);
+    const existing = db
+      .prepare(
+        `SELECT c.id FROM conversations c
+         INNER JOIN conversation_members m1 ON m1.conversation_id = c.id AND m1.user_id = ?
+         INNER JOIN conversation_members m2 ON m2.conversation_id = c.id AND m2.user_id = ?
+         WHERE c.type = 'direct'
+         LIMIT 1`,
+      )
+      .get(req.user!.id, targetUserId) as { id: string } | undefined;
 
-    const insertMember = db.prepare(
-      `INSERT INTO conversation_members (id, conversation_id, user_id, role, joined_at)
-       VALUES (?, ?, ?, 'member', ?)`,
-    );
-    insertMember.run(crypto.randomUUID(), convId, req.user!.id, nowIso);
-    insertMember.run(crypto.randomUUID(), convId, targetUserId, nowIso);
+    if (existing) {
+      convId = existing.id;
+    } else {
+      convId = crypto.randomUUID();
+      created = true;
+      db.prepare(
+        `INSERT INTO conversations (id, type, created_by, disappearing_seconds, created_at, updated_at)
+         VALUES (?, 'direct', ?, ?, ?, ?)`,
+      ).run(convId, req.user!.id, settings?.disappearing_default_seconds ?? 0, nowIso, nowIso);
+
+      const insertMember = db.prepare(
+        `INSERT INTO conversation_members (id, conversation_id, user_id, role, joined_at)
+         VALUES (?, ?, ?, 'member', ?)`,
+      );
+      insertMember.run(crypto.randomUUID(), convId, req.user!.id, nowIso);
+      insertMember.run(crypto.randomUUID(), convId, targetUserId, nowIso);
+    }
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
@@ -226,6 +250,11 @@ conversationsRouter.post('/conversations/direct', (req: AuthRequest, res: Respon
   }
 
   const summary = buildConversationSummary(convId, req.user!.id);
+  if (!created) {
+    res.json({ conversation: summary });
+    return;
+  }
+
   void invalidateConversationCaches([req.user!.id, targetUserId]);
   emitToUsers([targetUserId], 'conversation.updated', { conversationId: convId });
   res.status(201).json({ conversation: summary });
@@ -885,7 +914,7 @@ conversationsRouter.post('/communities/:id/leave', (req: AuthRequest, res: Respo
 });
 
 conversationsRouter.get('/channels', (req: AuthRequest, res: Response) => {
-  const q = String(req.query.q ?? '').trim().toLowerCase();
+  const q = String(req.query.q ?? '').trim().toLowerCase().replace(/^@+/, '');
   const db = getDb();
   const rows = db
     .prepare(

@@ -23,10 +23,8 @@ import { wsClient } from '../lib/wsClient';
 import { useChatStore } from '../store/useChatStore';
 import type { AuthUser, ConversationSummary, PublicUser, UserSettings, VisibilityRule } from '../types/chatflow';
 import { Avatar } from './Avatar';
+import { ChatWallpaperPanel } from './ChatWallpaperPanel';
 import { PWAInstallButton } from './PWAWidgets';
-
-import wallpaperObsidian from '../assets/images/wallpaper_obsidian_minimal_1797269450050.jpg';
-import wallpaperWarmLinen from '../assets/images/wallpaper_warm_linen_1797269449068.jpg';
 
 type SettingsTab = 'profile' | 'appearance' | 'privacy' | 'notifications' | 'security' | 'storage' | 'ai';
 
@@ -312,7 +310,7 @@ export const SettingsAndProfileView: React.FC<{ initialTab?: SettingsTab }> = ({
 
       {/* Main Content */}
       <div className="flex-1 overflow-y-auto p-6">
-        <div className="mx-auto max-w-2xl space-y-6">
+        <div className="mx-auto max-w-3xl space-y-6">
           {tab === 'profile' && (
             <>
               <div className="flex items-center gap-5 border-b border-neutral-200 dark:border-neutral-800 pb-6">
@@ -473,35 +471,18 @@ export const SettingsAndProfileView: React.FC<{ initialTab?: SettingsTab }> = ({
                 </div>
               </div>
 
-              <div>
-                <h2 className="font-display text-base font-semibold text-neutral-900 dark:text-neutral-100">
-                  Chat Wallpaper
-                </h2>
-                <div className="mt-3 grid grid-cols-3 gap-3">
-                  {[
-                    { id: 'default', label: 'Clean Minimal', preview: null },
-                    { id: 'obsidian', label: 'Obsidian Slate', preview: wallpaperObsidian },
-                    { id: 'linen', label: 'Warm Linen', preview: wallpaperWarmLinen },
-                  ].map((wp) => (
-                    <button
-                      key={wp.id}
-                      type="button"
-                      onClick={() => void updateSettings({ chatWallpaper: wp.id })}
-                      className={`overflow-hidden rounded-xl border text-left ${
-                        settings.chatWallpaper === wp.id
-                          ? 'border-[#FF6B35] ring-2 ring-[#FF6B35]/30'
-                          : 'border-neutral-200 dark:border-neutral-800'
-                      }`}
-                    >
-                      <div className="h-20 w-full bg-neutral-100 dark:bg-[#181818]">
-                        {wp.preview && (
-                          <img src={wp.preview} alt={wp.label} className="h-full w-full object-cover" />
-                        )}
-                      </div>
-                      <p className="p-2 text-xs font-medium text-neutral-800 dark:text-neutral-200">{wp.label}</p>
-                    </button>
-                  ))}
-                </div>
+              <div className="border-t border-neutral-200 dark:border-neutral-800 pt-6">
+                <ChatWallpaperPanel
+                  value={settings.chatWallpaper}
+                  theme={settings.theme}
+                  onSelectWallpaper={(chatWallpaper) => updateSettings({ chatWallpaper })}
+                  onWallpaperUploaded={(chatWallpaper) => {
+                    if (user) {
+                      setUser({ ...user, settings: { ...settings, chatWallpaper } });
+                    }
+                  }}
+                  onNotify={pushToast}
+                />
               </div>
             </div>
           )}
@@ -603,8 +584,16 @@ export const SettingsAndProfileView: React.FC<{ initialTab?: SettingsTab }> = ({
                           <button
                             type="button"
                             onClick={async () => {
-                              await apiFetch(`/api/v1/users/${b.user!.id}/block`, { method: 'DELETE' });
-                              await loadAuxData();
+                              try {
+                                await apiFetch(`/api/v1/users/${b.user!.id}/block`, { method: 'DELETE' });
+                                await loadAuxData();
+                              } catch (err) {
+                                pushToast({
+                                  title: 'Action failed',
+                                  body: err instanceof Error ? err.message : 'Unable to unblock user',
+                                  tone: 'error',
+                                });
+                              }
                             }}
                             className="rounded-lg border border-neutral-200 dark:border-neutral-700 px-2.5 py-1 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
                           >
@@ -732,8 +721,16 @@ export const SettingsAndProfileView: React.FC<{ initialTab?: SettingsTab }> = ({
                     <button
                       type="button"
                       onClick={async () => {
-                        await apiFetch('/api/v1/auth/sessions/revoke-all', { method: 'POST' });
-                        await loadAuxData();
+                        try {
+                          await apiFetch('/api/v1/auth/sessions/revoke-all', { method: 'POST' });
+                          await loadAuxData();
+                        } catch (err) {
+                          pushToast({
+                            title: 'Action failed',
+                            body: err instanceof Error ? err.message : 'Unable to revoke sessions',
+                            tone: 'error',
+                          });
+                        }
                       }}
                       className="text-xs font-medium text-red-500 hover:underline"
                     >
@@ -761,8 +758,16 @@ export const SettingsAndProfileView: React.FC<{ initialTab?: SettingsTab }> = ({
                         <button
                           type="button"
                           onClick={async () => {
-                            await apiFetch(`/api/v1/auth/sessions/${s.id}`, { method: 'DELETE' });
-                            await loadAuxData();
+                            try {
+                              await apiFetch(`/api/v1/auth/sessions/${s.id}`, { method: 'DELETE' });
+                              await loadAuxData();
+                            } catch (err) {
+                              pushToast({
+                                title: 'Action failed',
+                                body: err instanceof Error ? err.message : 'Unable to revoke session',
+                                tone: 'error',
+                              });
+                            }
                           }}
                           className="text-xs text-red-500 hover:underline"
                         >

@@ -1,8 +1,15 @@
 import React, { useEffect, useState } from 'react';
-import { MessageSquare, QrCode, ShieldCheck } from 'lucide-react';
+import { ExternalLink, MessageSquare, QrCode, RefreshCw, ShieldCheck } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { ApiError, apiFetch, setInMemoryToken } from '../lib/api';
-import { signInWithGooglePopup } from '../lib/googleAuth';
+import {
+  consumeGoogleRedirectResult,
+  GoogleAuthError,
+  isEmbeddedIframe,
+  mapFirebaseAuthError,
+  signInWithGooglePopup,
+  signInWithGoogleRedirect,
+} from '../lib/googleAuth';
 import { wsClient } from '../lib/wsClient';
 import { useChatStore } from '../store/useChatStore';
 import type { AuthUser } from '../types/chatflow';
@@ -11,6 +18,7 @@ export const AuthScreen: React.FC = () => {
   const setUser = useChatStore((s) => s.setUser);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [showRedirectRecovery, setShowRedirectRecovery] = useState(false);
   const [showQrLink, setShowQrLink] = useState(false);
 
   const [qrSession, setQrSession] = useState<{
@@ -19,33 +27,134 @@ export const AuthScreen: React.FC = () => {
     qrPayload: string;
   } | null>(null);
 
+  const inIframe = isEmbeddedIframe();
+  const fullTabSignInUrl =
+    typeof window !== 'undefined' ? `${window.location.origin}/?google_redirect=1` : '/?google_redirect=1';
+
   const completeAuth = (token: string, user: AuthUser) => {
     setInMemoryToken(token);
     setUser(user);
     wsClient.connect();
   };
 
+  const exchangeGoogleCredentials = async (googleAccessToken: string, idToken: string) => {
+    const res = await apiFetch<{ accessToken: string; user: AuthUser }>('/api/v1/auth/google-exchange', {
+      method: 'POST',
+      body: JSON.stringify({
+        googleAccessToken,
+        idToken,
+        deviceName: navigator.platform || 'Web Browser',
+      }),
+    });
+    completeAuth(res.accessToken, res.user);
+  };
+
+  // Handle redirect return results, OAuth callback errors, or ?google_redirect=1 auto-redirect in full tab
+  useEffect(() => {
+    let cancelled = false;
+
+    const checkRedirectAndParams = async () => {
+      const params = new URLSearchParams(window.location.search);
+      const authErrorParam = params.get('auth_error');
+      if (authErrorParam) {
+        setError(authErrorParam);
+        setShowRedirectRecovery(true);
+        window.history.replaceState({}, '', '/');
+      }
+
+      const wantsAutoRedirect = params.get('google_redirect') === '1';
+      if (wantsAutoRedirect) {
+        window.history.replaceState({}, '', '/');
+      }
+
+      try {
+        const redirectCreds = await consumeGoogleRedirectResult();
+        if (redirectCreds && !cancelled) {
+          setLoading(true);
+          await exchangeGoogleCredentials(redirectCreds.googleAccessToken, redirectCreds.idToken);
+          return;
+        }
+      } catch (err) {
+        if (!cancelled) {
+          const mapped = err instanceof ApiError ? err : mapFirebaseAuthError(err);
+          setError(mapped.message);
+          setShowRedirectRecovery(true);
+        }
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+
+      if (wantsAutoRedirect && !isEmbeddedIframe() && !cancelled) {
+        setLoading(true);
+        try {
+          await signInWithGoogleRedirect();
+        } catch (err) {
+          if (!cancelled) {
+            const mapped = mapFirebaseAuthError(err);
+            setError(mapped.message);
+            setShowRedirectRecovery(true);
+            setLoading(false);
+          }
+        }
+      }
+    };
+
+    void checkRedirectAndParams();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const handleGoogleSignIn = async () => {
     setError(null);
+    setShowRedirectRecovery(false);
     setLoading(true);
     try {
       const { googleAccessToken, idToken } = await signInWithGooglePopup();
-      const res = await apiFetch<{ accessToken: string; user: AuthUser }>('/api/v1/auth/google-exchange', {
-        method: 'POST',
-        body: JSON.stringify({
-          googleAccessToken,
-          idToken,
-          deviceName: navigator.platform || 'Web Browser',
-        }),
-      });
-      completeAuth(res.accessToken, res.user);
+      await exchangeGoogleCredentials(googleAccessToken, idToken);
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message);
-      } else {
-        setError('Google Sign-In was cancelled or blocked. Please allow pop-ups and try again.');
+        setShowRedirectRecovery(false);
+        return;
       }
+
+      const authErr = err instanceof GoogleAuthError ? err : mapFirebaseAuthError(err);
+      const autoFallbackCodes = new Set([
+        'auth/popup-blocked',
+        'auth/web-storage-unsupported',
+        'auth/operation-not-supported-in-this-environment',
+        'auth/unauthorized-domain',
+      ]);
+
+      // In a top-level browser/incognito tab, seamlessly fall back to a popup-free OAuth redirect
+      if (!isEmbeddedIframe() && autoFallbackCodes.has(authErr.code)) {
+        try {
+          await signInWithGoogleRedirect();
+          return;
+        } catch (redirectErr) {
+          const mappedRedirect = mapFirebaseAuthError(redirectErr);
+          setError(mappedRedirect.message);
+          setShowRedirectRecovery(true);
+          return;
+        }
+      }
+
+      setError(authErr.message);
+      setShowRedirectRecovery(authErr.canUseRedirect || authErr.isPopupIssue);
     } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRedirectFallback = async () => {
+    setError(null);
+    setLoading(true);
+    try {
+      await signInWithGoogleRedirect();
+    } catch (err) {
+      const mapped = mapFirebaseAuthError(err);
+      setError(mapped.message);
       setLoading(false);
     }
   };
@@ -156,9 +265,34 @@ export const AuthScreen: React.FC = () => {
           {error && (
             <div
               role="alert"
-              className="rounded-xl border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-4 py-3 text-xs text-red-700 dark:text-red-300"
+              className="rounded-xl border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-4 py-3 text-xs text-red-700 dark:text-red-300 space-y-2.5"
             >
-              {error}
+              <p>{error}</p>
+              {showRedirectRecovery && (
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  {inIframe ? (
+                    <a
+                      href={fullTabSignInUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#FF6B35] hover:bg-[#e55a27] px-3 py-1.5 text-xs font-semibold text-white transition-colors"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>Open in full tab to sign in (no pop-ups)</span>
+                    </a>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={() => void handleRedirectFallback()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#FF6B35] hover:bg-[#e55a27] disabled:opacity-60 px-3 py-1.5 text-xs font-semibold text-white transition-colors"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      <span>Continue without pop-ups (Redirect)</span>
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -191,12 +325,27 @@ export const AuthScreen: React.FC = () => {
                 <span>{loading ? 'Signing in with Google...' : 'Continue with Google'}</span>
               </button>
 
-              <div className="pt-2 text-center">
+              {inIframe && !error && (
+                <div className="text-center">
+                  <a
+                    href={fullTabSignInUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1.5 text-xs text-neutral-500 hover:text-[#FF6B35] transition-colors"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />
+                    <span>Pop-ups blocked? Open in full tab to sign in</span>
+                  </a>
+                </div>
+              )}
+
+              <div className="pt-1 text-center">
                 <button
                   type="button"
                   onClick={() => {
                     setShowQrLink(true);
                     setError(null);
+                    setShowRedirectRecovery(false);
                   }}
                   className="inline-flex items-center gap-1.5 text-xs text-neutral-500 hover:text-[#FF6B35] transition-colors"
                 >

@@ -100,7 +100,21 @@ export async function authenticateSessionTokenAsync(
   const tokenHash = hashToken(rawToken);
   const cached = await getCachedSessionUser(tokenHash);
   if (cached) {
-    return cached;
+    const stillActive = getDb()
+      .prepare(
+        `SELECT 1
+         FROM sessions s
+         INNER JOIN users u ON u.id = s.user_id
+         WHERE s.id = ? AND s.revoked_at IS NULL AND s.expires_at > ?
+           AND u.is_suspended = 0 AND u.deleted_at IS NULL`,
+      )
+      .get(cached.sessionId, new Date().toISOString());
+
+    if (stillActive) {
+      return cached;
+    }
+    await invalidateCachedSession(tokenHash);
+    return null;
   }
 
   const user = authenticateSessionToken(rawToken);

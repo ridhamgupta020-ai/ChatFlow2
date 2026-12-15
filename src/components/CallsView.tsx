@@ -12,11 +12,30 @@ export const CallsView: React.FC<{
   const [calls, setCalls] = useState<CallRecord[]>([]);
   const [loading, setLoading] = useState(true);
 
+  const pushToast = useChatStore((s) => s.pushToast);
+
   useEffect(() => {
+    let cancelled = false;
     void apiFetch<{ calls: CallRecord[] }>('/api/v1/calls')
-      .then((res) => setCalls(res.calls))
-      .finally(() => setLoading(false));
-  }, []);
+      .then((res) => {
+        if (!cancelled) setCalls(res.calls);
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          pushToast({
+            title: 'Could not load calls',
+            body: err instanceof Error ? err.message : 'Unable to fetch call history',
+            tone: 'error',
+          });
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pushToast]);
 
   return (
     <div className="flex-1 overflow-y-auto bg-white dark:bg-[#101010] p-6">

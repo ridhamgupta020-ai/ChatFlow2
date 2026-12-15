@@ -1,10 +1,13 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
+  AlertCircle,
   Archive,
   Bookmark,
   Check,
   CheckCheck,
+  ChevronRight,
+  Loader2,
   Lock,
   MessageSquarePlus,
   Pin,
@@ -62,6 +65,8 @@ export const ConversationList: React.FC<ConversationListProps> = ({
   const [userQuery, setUserQuery] = useState('');
   const [foundUsers, setFoundUsers] = useState<PublicUser[]>([]);
   const [searchingUsers, setSearchingUsers] = useState(false);
+  const [userSearchError, setUserSearchError] = useState<string | null>(null);
+  const [startingChatUserId, setStartingChatUserId] = useState<string | null>(null);
   const [groupName, setGroupName] = useState('');
   const [groupDesc, setGroupDesc] = useState('');
   const [selectedGroupMembers, setSelectedGroupMembers] = useState<string[]>([]);
@@ -74,9 +79,12 @@ export const ConversationList: React.FC<ConversationListProps> = ({
   const [globalSearching, setGlobalSearching] = useState(false);
 
   const parentRef = useRef<HTMLDivElement>(null);
+  const discoverSeqRef = useRef(0);
+  const discoverAbortRef = useRef<AbortController | null>(null);
+  const skipNextDebounceRef = useRef(false);
 
   const filtered = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
+    const q = searchQuery.trim().toLowerCase().replace(/^@+/, '');
     return conversations.filter((c) => {
       if (archivedOnly ? !c.isArchived : c.isArchived) return false;
       if (folder === 'unread' && c.unreadCount === 0) return false;
@@ -84,41 +92,106 @@ export const ConversationList: React.FC<ConversationListProps> = ({
       if (folder === 'channels' && c.type !== 'channel' && c.type !== 'community_announcement') return false;
       if (folder === 'personal' && c.type !== 'self') return false;
       if (q) {
-        const hay = `${c.title} ${c.peer?.username ?? ''} ${c.lastMessage?.content ?? ''}`.toLowerCase();
+        const selfHandle = c.type === 'self' ? `${user?.username ?? ''} ${user?.displayName ?? ''}` : '';
+        const hay =
+          `${c.title} ${c.peer?.username ?? ''} ${c.peer?.displayName ?? ''} ${selfHandle} ${c.lastMessage?.content ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [conversations, archivedOnly, folder, searchQuery]);
+  }, [conversations, archivedOnly, folder, searchQuery, user?.username, user?.displayName]);
 
   const virtualizer = useVirtualizer({
     count: filtered.length,
     getScrollElement: () => parentRef.current,
     estimateSize: () => 74,
+    initialRect: { width: 340, height: 600 },
     overscan: 8,
   });
 
-  const handleDiscoverUsers = async (q: string) => {
-    setUserQuery(q);
+  const executeDiscoverUsers = useCallback(async (q: string) => {
+    discoverAbortRef.current?.abort();
+    const controller = new AbortController();
+    discoverAbortRef.current = controller;
+    const seq = ++discoverSeqRef.current;
+
+    setUserSearchError(null);
     setSearchingUsers(true);
     try {
-      const res = await apiFetch<{ users: PublicUser[] }>(`/api/v1/users/search?q=${encodeURIComponent(q)}`);
-      setFoundUsers(res.users);
-    } catch {
-      setFoundUsers([]);
+      const res = await apiFetch<{ users: PublicUser[] }>(
+        `/api/v1/users/search?q=${encodeURIComponent(q)}`,
+        { signal: controller.signal },
+      );
+      if (seq === discoverSeqRef.current) {
+        setFoundUsers(res.users);
+      }
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      if (seq === discoverSeqRef.current) {
+        setFoundUsers([]);
+        setUserSearchError(err instanceof Error ? err.message : 'Unable to load users. Please try again.');
+      }
     } finally {
-      setSearchingUsers(false);
+      if (seq === discoverSeqRef.current && !controller.signal.aborted) {
+        setSearchingUsers(false);
+      }
     }
-  };
+  }, []);
+
+  const openNewModal = useCallback(
+    (mode: 'direct' | 'group', initialQuery = '') => {
+      skipNextDebounceRef.current = true;
+      setShowNewModal(mode);
+      setUserQuery(initialQuery);
+      setUserSearchError(null);
+      setStartingChatUserId(null);
+      void executeDiscoverUsers(initialQuery);
+    },
+    [executeDiscoverUsers],
+  );
+
+  const closeNewModal = useCallback(() => {
+    discoverAbortRef.current?.abort();
+    setShowNewModal(null);
+    setUserSearchError(null);
+    setSearchingUsers(false);
+    setStartingChatUserId(null);
+  }, []);
+
+  useEffect(() => {
+    if (!showNewModal) return;
+    if (skipNextDebounceRef.current) {
+      skipNextDebounceRef.current = false;
+      return;
+    }
+
+    setUserSearchError(null);
+    setSearchingUsers(true);
+    const timer = window.setTimeout(() => {
+      void executeDiscoverUsers(userQuery);
+    }, 300);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [showNewModal, userQuery, executeDiscoverUsers]);
+
+  useEffect(() => {
+    return () => {
+      discoverAbortRef.current?.abort();
+    };
+  }, []);
 
   const startDirectChat = async (targetUserId: string) => {
+    if (startingChatUserId) return;
+    setStartingChatUserId(targetUserId);
     try {
       const res = await apiFetch<{ conversation: ConversationSummary }>('/api/v1/conversations/direct', {
         method: 'POST',
         body: JSON.stringify({ targetUserId }),
       });
       upsertConversation(res.conversation);
-      setShowNewModal(null);
+      closeNewModal();
       setActiveNav('chats');
       onSelectConversation(res.conversation.id);
     } catch (err) {
@@ -127,6 +200,8 @@ export const ConversationList: React.FC<ConversationListProps> = ({
         body: err instanceof Error ? err.message : 'Request failed',
         tone: 'error',
       });
+    } finally {
+      setStartingChatUserId(null);
     }
   };
 
@@ -244,10 +319,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
             type="button"
             title="New direct chat"
             aria-label="New chat"
-            onClick={() => {
-              setShowNewModal('direct');
-              void handleDiscoverUsers('');
-            }}
+            onClick={() => openNewModal('direct', '')}
             className="flex h-9 w-9 items-center justify-center rounded-lg text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-[#181818] transition-colors"
           >
             <MessageSquarePlus className="h-4 w-4" />
@@ -256,10 +328,7 @@ export const ConversationList: React.FC<ConversationListProps> = ({
             type="button"
             title="New group"
             aria-label="New group"
-            onClick={() => {
-              setShowNewModal('group');
-              void handleDiscoverUsers('');
-            }}
+            onClick={() => openNewModal('group', '')}
             className="flex h-9 w-9 items-center justify-center rounded-lg text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-[#181818] transition-colors"
           >
             <Users className="h-4 w-4" />
@@ -272,13 +341,23 @@ export const ConversationList: React.FC<ConversationListProps> = ({
         <div className="relative">
           <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-neutral-400" />
           <input
-            type="search"
+            type="text"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search conversations or @username"
             aria-label="Search conversations"
-            className="w-full rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#181818] pl-9 pr-3 py-2 text-xs text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-500 focus:border-[#FF6B35] focus:outline-none"
+            className="w-full rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#181818] pl-9 pr-8 py-2 text-xs text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-500 focus:border-[#FF6B35] focus:outline-none"
           />
+          {searchQuery && (
+            <button
+              type="button"
+              aria-label="Clear conversation search"
+              onClick={() => setSearchQuery('')}
+              className="absolute right-2 top-2 flex h-5 w-5 items-center justify-center rounded-full text-neutral-400 hover:bg-neutral-200 dark:hover:bg-neutral-700 hover:text-neutral-700 dark:hover:text-neutral-200"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
@@ -396,23 +475,26 @@ export const ConversationList: React.FC<ConversationListProps> = ({
         {filtered.length === 0 ? (
           <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
             <p className="text-sm font-medium text-neutral-700 dark:text-neutral-300">
-              {archivedOnly ? 'No archived conversations' : 'No conversations yet'}
+              {archivedOnly
+                ? 'No archived conversations'
+                : searchQuery.trim()
+                  ? 'No matching conversations'
+                  : 'No conversations yet'}
             </p>
             <p className="mt-1 text-xs text-neutral-500 max-w-[220px]">
               {archivedOnly
                 ? 'Archived chats remain muted and hidden from your main inbox.'
-                : 'Find another user by username or start a group conversation.'}
+                : searchQuery.trim()
+                  ? 'Search users by @username to start a new direct chat.'
+                  : 'Find another user by username or start a group conversation.'}
             </p>
             {!archivedOnly && (
               <button
                 type="button"
-                onClick={() => {
-                  setShowNewModal('direct');
-                  void handleDiscoverUsers('');
-                }}
+                onClick={() => openNewModal('direct', searchQuery.trim())}
                 className="mt-4 rounded-lg bg-[#FF6B35] px-4 py-2 text-xs font-semibold text-white hover:bg-[#e85a26]"
               >
-                Start a Conversation
+                {searchQuery.trim() ? `Find "${searchQuery.trim()}"` : 'Start a Conversation'}
               </button>
             )}
           </div>
@@ -534,74 +616,131 @@ export const ConversationList: React.FC<ConversationListProps> = ({
 
       {/* New Direct Chat / New Group Modal */}
       {showNewModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div className="w-full max-w-md rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#181818] p-5 shadow-2xl">
-            <div className="flex items-center justify-between pb-3 border-b border-neutral-200 dark:border-neutral-800">
-              <h3 className="font-display text-base font-semibold">
-                {showNewModal === 'direct' ? 'Start New Conversation' : 'Create Group or Join via Invite'}
-              </h3>
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="new-chat-modal-title"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/65 p-0 sm:p-4"
+        >
+          <div className="flex w-full max-w-md max-h-[88dvh] flex-col overflow-hidden rounded-t-2xl sm:rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-[#141414] shadow-2xl">
+            {/* Modal Header */}
+            <div className="flex items-center justify-between px-4 py-3.5 border-b border-neutral-200 dark:border-neutral-800 bg-neutral-50/70 dark:bg-[#181818]">
+              <div>
+                <h3 id="new-chat-modal-title" className="font-display text-base font-semibold text-neutral-900 dark:text-neutral-100">
+                  {showNewModal === 'direct' ? 'Start New Conversation' : 'Create Group or Join via Invite'}
+                </h3>
+                {showNewModal === 'direct' && (
+                  <p className="text-[11px] text-neutral-500 dark:text-neutral-400">
+                    {searchingUsers
+                      ? 'Searching contacts...'
+                      : `${foundUsers.length} ${foundUsers.length === 1 ? 'contact' : 'contacts'} available`}
+                  </p>
+                )}
+              </div>
               <button
                 type="button"
-                onClick={() => setShowNewModal(null)}
-                className="text-neutral-400 hover:text-neutral-600"
+                aria-label="Close modal"
+                onClick={closeNewModal}
+                className="flex h-8 w-8 items-center justify-center rounded-lg text-neutral-400 hover:bg-neutral-200/70 dark:hover:bg-neutral-800 hover:text-neutral-700 dark:hover:text-neutral-200 transition-colors"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
             {showNewModal === 'group' && (
-              <form onSubmit={handleCreateGroup} className="mt-4 space-y-3">
+              <form onSubmit={handleCreateGroup} className="flex-1 overflow-y-auto p-4 space-y-3">
                 <input
                   type="text"
                   required
                   value={groupName}
                   onChange={(e) => setGroupName(e.target.value)}
                   placeholder="Group name"
-                  className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-[#101010] px-3 py-2 text-sm focus:border-[#FF6B35] focus:outline-none"
+                  className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-[#101010] px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100 focus:border-[#FF6B35] focus:outline-none"
                 />
                 <input
                   type="text"
                   value={groupDesc}
                   onChange={(e) => setGroupDesc(e.target.value)}
                   placeholder="Group description (optional)"
-                  className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-[#101010] px-3 py-2 text-sm focus:border-[#FF6B35] focus:outline-none"
+                  className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-[#101010] px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100 focus:border-[#FF6B35] focus:outline-none"
                 />
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-neutral-400" />
+                  <input
+                    type="text"
+                    value={userQuery}
+                    onChange={(e) => setUserQuery(e.target.value)}
+                    placeholder="Filter participants by username or display name..."
+                    aria-label="Filter group participants"
+                    className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-[#101010] pl-9 pr-8 py-2 text-xs text-neutral-900 dark:text-neutral-100 focus:border-[#FF6B35] focus:outline-none"
+                  />
+                  {userQuery && (
+                    <button
+                      type="button"
+                      aria-label="Clear participant search"
+                      onClick={() => setUserQuery('')}
+                      className="absolute right-2 top-2 flex h-5 w-5 items-center justify-center rounded-full text-neutral-400 hover:bg-neutral-200 dark:hover:bg-neutral-700"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
                 <div className="text-xs font-medium text-neutral-500">
                   Select participants ({selectedGroupMembers.length} selected):
                 </div>
-                <div className="max-h-40 overflow-y-auto space-y-1 border border-neutral-200 dark:border-neutral-800 rounded-lg p-2">
-                  {foundUsers.map((u) => {
-                    const checked = selectedGroupMembers.includes(u.id);
-                    return (
-                      <label
-                        key={u.id}
-                        className="flex items-center gap-2.5 rounded-md p-1.5 hover:bg-neutral-100 dark:hover:bg-[#101010] cursor-pointer"
+                <div className="max-h-44 overflow-y-auto space-y-1 border border-neutral-200 dark:border-neutral-800 rounded-lg p-2 bg-neutral-50/40 dark:bg-[#101010]">
+                  {searchingUsers && (
+                    <div className="flex items-center justify-center gap-2 py-4 text-xs text-neutral-500">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#FF6B35]" />
+                      <span>Searching users...</span>
+                    </div>
+                  )}
+                  {!searchingUsers && userSearchError && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-red-500/10 p-2 text-xs text-red-500">
+                      <span>{userSearchError}</span>
+                      <button
+                        type="button"
+                        onClick={() => void executeDiscoverUsers(userQuery)}
+                        className="font-semibold underline"
                       >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={() =>
-                            setSelectedGroupMembers((prev) =>
-                              checked ? prev.filter((id) => id !== u.id) : [...prev, u.id],
-                            )
-                          }
-                          className="accent-[#FF6B35]"
-                        />
-                        <Avatar src={u.avatarUrl} name={u.displayName} size="xs" />
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-medium truncate">{u.displayName}</div>
-                          <div className="text-[11px] text-neutral-500 truncate">@{u.username}</div>
-                        </div>
-                      </label>
-                    );
-                  })}
-                  {foundUsers.length === 0 && (
-                    <p className="text-xs text-neutral-500 p-2">No other registered users found yet.</p>
+                        Retry
+                      </button>
+                    </div>
+                  )}
+                  {!searchingUsers &&
+                    !userSearchError &&
+                    foundUsers.map((u) => {
+                      const checked = selectedGroupMembers.includes(u.id);
+                      return (
+                        <label
+                          key={u.id}
+                          className="flex items-center gap-2.5 rounded-md p-1.5 hover:bg-neutral-100 dark:hover:bg-[#181818] cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() =>
+                              setSelectedGroupMembers((prev) =>
+                                checked ? prev.filter((id) => id !== u.id) : [...prev, u.id],
+                              )
+                            }
+                            className="accent-[#FF6B35]"
+                          />
+                          <Avatar src={u.avatarUrl} name={u.displayName} size="xs" isOnline={u.isOnline} />
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-medium truncate">{u.displayName}</div>
+                            <div className="text-[11px] text-neutral-500 truncate">@{u.username}</div>
+                          </div>
+                        </label>
+                      );
+                    })}
+                  {!searchingUsers && !userSearchError && foundUsers.length === 0 && (
+                    <p className="text-xs text-neutral-500 p-2 text-center">No matching users found</p>
                   )}
                 </div>
                 <button
                   type="submit"
-                  className="w-full rounded-lg bg-[#FF6B35] py-2 text-sm font-semibold text-white hover:bg-[#e85a26]"
+                  className="w-full rounded-lg bg-[#FF6B35] py-2 text-sm font-semibold text-white hover:bg-[#e85a26] transition-colors"
                 >
                   Create Group
                 </button>
@@ -629,36 +768,122 @@ export const ConversationList: React.FC<ConversationListProps> = ({
             )}
 
             {showNewModal === 'direct' && (
-              <div className="mt-4 space-y-3">
-                <input
-                  type="text"
-                  value={userQuery}
-                  onChange={(e) => void handleDiscoverUsers(e.target.value)}
-                  placeholder="Search by @username, display name, or email..."
-                  className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-[#101010] px-3 py-2 text-sm focus:border-[#FF6B35] focus:outline-none"
-                />
-                <div className="max-h-72 overflow-y-auto divide-y divide-neutral-100 dark:divide-neutral-800">
-                  {searchingUsers && <p className="py-4 text-center text-xs text-neutral-500">Searching users...</p>}
-                  {!searchingUsers && foundUsers.length === 0 && (
-                    <p className="py-6 text-center text-xs text-neutral-500">
-                      No other users found. Open another browser/incognito tab to register a second user and chat in real time!
-                    </p>
-                  )}
-                  {foundUsers.map((u) => (
-                    <button
-                      key={u.id}
-                      type="button"
-                      onClick={() => void startDirectChat(u.id)}
-                      className="flex w-full items-center gap-3 py-2.5 px-2 text-left hover:bg-neutral-50 dark:hover:bg-[#101010] rounded-lg"
+              <div className="flex flex-1 min-h-0 flex-col">
+                {/* Sticky Search Bar */}
+                <div className="p-3.5 border-b border-neutral-100 dark:border-neutral-800/80 bg-white dark:bg-[#141414]">
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-neutral-400" />
+                    <input
+                      type="text"
+                      autoFocus
+                      value={userQuery}
+                      onChange={(e) => setUserQuery(e.target.value)}
+                      placeholder="Search by username or display name..."
+                      aria-label="Search users"
+                      className="w-full rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-[#101010] pl-9 pr-9 py-2 text-sm text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-500 focus:border-[#FF6B35] focus:outline-none"
+                    />
+                    {userQuery && (
+                      <button
+                        type="button"
+                        aria-label="Clear search"
+                        onClick={() => setUserQuery('')}
+                        className="absolute right-2.5 top-2 flex h-5 w-5 items-center justify-center rounded-full text-neutral-400 hover:bg-neutral-200 dark:hover:bg-neutral-800 hover:text-neutral-700 dark:hover:text-neutral-200 transition-colors"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* WhatsApp-style Contact List */}
+                <div className="flex-1 overflow-y-auto divide-y divide-neutral-100 dark:divide-neutral-800/70">
+                  {searchingUsers && (
+                    <div
+                      role="status"
+                      aria-live="polite"
+                      className="flex flex-col items-center justify-center gap-2 py-10 text-xs text-neutral-500"
                     >
-                      <Avatar src={u.avatarUrl} name={u.displayName} size="sm" isOnline={u.isOnline} />
-                      <div className="min-w-0 flex-1">
-                        <div className="text-sm font-medium truncate">{u.displayName}</div>
-                        <div className="text-xs text-neutral-500 truncate">@{u.username}</div>
+                      <Loader2 className="h-5 w-5 animate-spin text-[#FF6B35]" />
+                      <span>Searching users...</span>
+                    </div>
+                  )}
+
+                  {!searchingUsers && userSearchError && (
+                    <div role="alert" className="flex flex-col items-center justify-center gap-2.5 px-6 py-10 text-center">
+                      <AlertCircle className="h-6 w-6 text-red-500" />
+                      <p className="text-xs text-red-500 dark:text-red-400">{userSearchError}</p>
+                      <button
+                        type="button"
+                        onClick={() => void executeDiscoverUsers(userQuery)}
+                        className="rounded-lg bg-[#FF6B35] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#e85a26] transition-colors"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
+
+                  {!searchingUsers && !userSearchError && foundUsers.length === 0 && (
+                    <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
+                      <div className="flex h-11 w-11 items-center justify-center rounded-full bg-neutral-100 dark:bg-[#1e1e1e] text-neutral-400 mb-3">
+                        <Search className="h-5 w-5" />
                       </div>
-                      <span className="text-xs font-medium text-[#FF6B35]">Chat</span>
-                    </button>
-                  ))}
+                      <p className="text-sm font-medium text-neutral-800 dark:text-neutral-200">
+                        No matching users found
+                      </p>
+                      <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400 max-w-[240px]">
+                        {userQuery.trim()
+                          ? 'Check the spelling or search by another username or display name.'
+                          : 'No other registered users are available yet.'}
+                      </p>
+                    </div>
+                  )}
+
+                  {!searchingUsers &&
+                    !userSearchError &&
+                    foundUsers.map((u) => {
+                      const isOpening = startingChatUserId === u.id;
+                      return (
+                        <button
+                          key={u.id}
+                          type="button"
+                          disabled={Boolean(startingChatUserId)}
+                          onClick={() => void startDirectChat(u.id)}
+                          className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-neutral-50 dark:hover:bg-[#1b1b1b] disabled:opacity-60 transition-colors"
+                        >
+                          <Avatar src={u.avatarUrl} name={u.displayName} size="md" isOnline={u.isOnline} />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate text-sm font-semibold text-neutral-900 dark:text-neutral-100">
+                                {u.displayName}
+                              </span>
+                              {u.isOnline && (
+                                <span className="shrink-0 text-[10px] font-medium text-emerald-500">
+                                  Online
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex items-center gap-1.5 text-xs text-neutral-500 dark:text-neutral-400 truncate">
+                              <span className="truncate font-mono text-[11px] text-[#FF6B35]/90">
+                                @{u.username}
+                              </span>
+                              {u.about && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="truncate">{u.about}</span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                          <span className="shrink-0 text-[#FF6B35]">
+                            {isOpening ? (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : (
+                              <ChevronRight className="h-4 w-4" />
+                            )}
+                          </span>
+                        </button>
+                      );
+                    })}
                 </div>
               </div>
             )}

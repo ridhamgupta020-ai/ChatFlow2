@@ -37,13 +37,11 @@ import {
 } from 'lucide-react';
 import { apiFetch, getInMemoryToken } from '../lib/api';
 import { cacheMessages, enqueueOfflineMessage, loadCachedMessages } from '../lib/offlineStore';
+import { resolveWallpaperLayers } from '../lib/wallpapers';
 import { wsClient } from '../lib/wsClient';
 import { useChatStore } from '../store/useChatStore';
 import type { ConversationSummary, MessageItem, PublicUser } from '../types/chatflow';
 import { Avatar } from './Avatar';
-
-import wallpaperObsidian from '../assets/images/wallpaper_obsidian_minimal_1797269450050.jpg';
-import wallpaperWarmLinen from '../assets/images/wallpaper_warm_linen_1797269449068.jpg';
 
 const QUICK_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🙏', '🔥', '🎉', '👏', '💯', '🚀', '✨'];
 const QUICK_STICKERS = [
@@ -723,25 +721,33 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
 
   const handleSendSticker = async (symbol: string, label: string) => {
     setShowEmojiPicker(false);
-    const res = await apiFetch<{ message: MessageItem }>('/api/v1/messages', {
-      method: 'POST',
-      body: JSON.stringify({
-        conversationId: conversation.id,
-        clientMessageId: crypto.randomUUID(),
-        type: 'sticker',
-        content: symbol,
-        metadata: { label },
-      }),
-    });
-    upsertMessage(res.message);
+    try {
+      const res = await apiFetch<{ message: MessageItem }>('/api/v1/messages', {
+        method: 'POST',
+        body: JSON.stringify({
+          conversationId: conversation.id,
+          clientMessageId: crypto.randomUUID(),
+          type: 'sticker',
+          content: symbol,
+          metadata: { label },
+        }),
+      });
+      upsertMessage(res.message);
+    } catch (err) {
+      pushToast({ title: 'Sticker failed', body: err instanceof Error ? err.message : 'Unable to send sticker', tone: 'error' });
+    }
   };
 
   const handleVotePoll = async (messageId: string, optionId: string) => {
-    const res = await apiFetch<{ message: MessageItem }>(`/api/v1/messages/${messageId}/poll-vote`, {
-      method: 'POST',
-      body: JSON.stringify({ optionId }),
-    });
-    upsertMessage(res.message);
+    try {
+      const res = await apiFetch<{ message: MessageItem }>(`/api/v1/messages/${messageId}/poll-vote`, {
+        method: 'POST',
+        body: JSON.stringify({ optionId }),
+      });
+      upsertMessage(res.message);
+    } catch (err) {
+      pushToast({ title: 'Vote failed', body: err instanceof Error ? err.message : 'Unable to record vote', tone: 'error' });
+    }
   };
 
   const handleForwardTo = async (targetConvId: string) => {
@@ -767,12 +773,16 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
 
   const handleBulkDelete = async (scope: 'me' | 'everyone') => {
     if (selectedIds.size === 0) return;
-    await apiFetch('/api/v1/messages/bulk-delete', {
-      method: 'POST',
-      body: JSON.stringify({ messageIds: Array.from(selectedIds), scope }),
-    });
-    setSelectionMode(false);
-    setSelectedIds(new Set());
+    try {
+      await apiFetch('/api/v1/messages/bulk-delete', {
+        method: 'POST',
+        body: JSON.stringify({ messageIds: Array.from(selectedIds), scope }),
+      });
+      setSelectionMode(false);
+      setSelectedIds(new Set());
+    } catch (err) {
+      pushToast({ title: 'Delete failed', body: err instanceof Error ? err.message : 'Unable to delete messages', tone: 'error' });
+    }
   };
 
   // Optional AI helper calls
@@ -848,19 +858,17 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
   };
 
   // Wallpaper resolution
-  const wallpaperStyle = useMemo<React.CSSProperties>(() => {
-    const wp = user?.settings?.chatWallpaper ?? 'default';
-    if (wp === 'obsidian') {
-      return { backgroundImage: `url(${wallpaperObsidian})`, backgroundSize: 'cover', backgroundPosition: 'center' };
-    }
-    if (wp === 'linen') {
-      return { backgroundImage: `url(${wallpaperWarmLinen})`, backgroundSize: 'cover', backgroundPosition: 'center' };
-    }
-    if (wp === 'solid_dark') {
-      return { backgroundColor: '#121212' };
-    }
-    return {};
-  }, [user?.settings?.chatWallpaper, theme]);
+  const resolvedTheme: 'light' | 'dark' =
+    theme === 'light' || theme === 'dark'
+      ? theme
+      : typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-color-scheme: dark)').matches
+        ? 'dark'
+        : 'light';
+
+  const wallpaperLayers = useMemo(
+    () => resolveWallpaperLayers(user?.settings?.chatWallpaper, resolvedTheme),
+    [user?.settings?.chatWallpaper, resolvedTheme],
+  );
 
   // Locked conversation screen
   if (conversation.isLocked && !unlockedThisSession) {
@@ -1094,10 +1102,14 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                   setInChatResults([]);
                   return;
                 }
-                const res = await apiFetch<{ results: MessageItem[] }>(
-                  `/api/v1/search?conversationId=${conversation.id}&q=${encodeURIComponent(q)}`,
-                );
-                setInChatResults(res.results);
+                try {
+                  const res = await apiFetch<{ results: MessageItem[] }>(
+                    `/api/v1/search?conversationId=${conversation.id}&q=${encodeURIComponent(q)}`,
+                  );
+                  setInChatResults(res.results);
+                } catch {
+                  setInChatResults([]);
+                }
               }}
               placeholder="Search messages in this conversation..."
               className="flex-1 rounded-lg border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-[#101010] px-3 py-1.5 text-xs focus:border-[#FF6B35] focus:outline-none"
@@ -1159,12 +1171,31 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
       )}
 
       {/* Virtualized Message Canvas */}
-      <div
-        ref={scrollContainerRef}
-        onScroll={handleScroll}
-        style={wallpaperStyle}
-        className="flex-1 overflow-y-auto px-3 sm:px-6 py-4"
-      >
+      <div className="relative flex flex-1 min-h-0 flex-col overflow-hidden">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0"
+          style={wallpaperLayers.baseStyle}
+        />
+        {wallpaperLayers.patternStyle && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0"
+            style={wallpaperLayers.patternStyle}
+          />
+        )}
+        {wallpaperLayers.dimOpacity > 0 && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 bg-black"
+            style={{ opacity: wallpaperLayers.dimOpacity }}
+          />
+        )}
+        <div
+          ref={scrollContainerRef}
+          onScroll={handleScroll}
+          className="relative z-10 flex-1 overflow-y-auto px-3 sm:px-6 py-4"
+        >
         {hasOlder && (
           <div className="mb-3 flex justify-center">
             <button
@@ -1304,7 +1335,11 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                                   onClick={async () => {
                                     setViewOnceOpenMsg(m);
                                     if (!isMine) {
-                                      await apiFetch(`/api/v1/messages/${m.id}/view-once`, { method: 'POST' });
+                                      try {
+                                        await apiFetch(`/api/v1/messages/${m.id}/view-once`, { method: 'POST' });
+                                      } catch {
+                                        // ignore transient receipt error
+                                      }
                                     }
                                   }}
                                   className="text-xs font-semibold underline"
@@ -1471,7 +1506,7 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                                     void apiFetch(`/api/v1/messages/${m.id}/reactions`, {
                                       method: 'POST',
                                       body: JSON.stringify({ emoji: r.emoji }),
-                                    })
+                                    }).catch(() => {})
                                   }
                                   className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] ${
                                     isMine
@@ -1530,7 +1565,7 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                                     void apiFetch(`/api/v1/messages/${m.id}/reactions`, {
                                       method: 'POST',
                                       body: JSON.stringify({ emoji: em }),
-                                    })
+                                    }).catch(() => {})
                                   }
                                   className="px-1 text-xs hover:scale-110 transition-transform"
                                 >
@@ -1568,10 +1603,14 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                                 type="button"
                                 title="Star"
                                 onClick={async () => {
-                                  const res = await apiFetch<{ starred: boolean }>(`/api/v1/messages/${m.id}/star`, {
-                                    method: 'POST',
-                                  });
-                                  upsertMessage({ ...m, isStarred: res.starred });
+                                  try {
+                                    const res = await apiFetch<{ starred: boolean }>(`/api/v1/messages/${m.id}/star`, {
+                                      method: 'POST',
+                                    });
+                                    upsertMessage({ ...m, isStarred: res.starred });
+                                  } catch (err) {
+                                    pushToast({ title: 'Star failed', body: err instanceof Error ? err.message : 'Unable to star message', tone: 'error' });
+                                  }
                                 }}
                                 className="p-1 hover:text-[#FF6B35]"
                               >
@@ -1581,7 +1620,9 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                                 type="button"
                                 title="Pin"
                                 onClick={() =>
-                                  void apiFetch(`/api/v1/messages/${m.id}/pin`, { method: 'POST' })
+                                  void apiFetch(`/api/v1/messages/${m.id}/pin`, { method: 'POST' }).catch((err) => {
+                                    pushToast({ title: 'Pin failed', body: err instanceof Error ? err.message : 'Unable to pin message', tone: 'error' });
+                                  })
                                 }
                                 className="p-1 hover:text-[#FF6B35]"
                               >
@@ -1616,6 +1657,8 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                                 onClick={() =>
                                   void apiFetch(`/api/v1/messages/${m.id}?scope=${isMine ? 'everyone' : 'me'}`, {
                                     method: 'DELETE',
+                                  }).catch((err) => {
+                                    pushToast({ title: 'Delete failed', body: err instanceof Error ? err.message : 'Unable to delete message', tone: 'error' });
                                   })
                                 }
                                 className="p-1 hover:text-red-500"
@@ -1633,6 +1676,7 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
             })}
           </div>
         )}
+        </div>
       </div>
 
       {/* Upload Progress */}
@@ -1742,9 +1786,13 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
               type="button"
               onClick={async () => {
                 setShowAttachMenu(false);
-                const res = await apiFetch<{ users: PublicUser[] }>('/api/v1/users/search?q=');
-                setContactsList(res.users);
-                setShowContactPicker(true);
+                try {
+                  const res = await apiFetch<{ users: PublicUser[] }>('/api/v1/users/search?q=');
+                  setContactsList(res.users);
+                  setShowContactPicker(true);
+                } catch (err) {
+                  pushToast({ title: 'Load failed', body: err instanceof Error ? err.message : 'Unable to load contacts', tone: 'error' });
+                }
               }}
               className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 hover:bg-neutral-100 dark:hover:bg-[#101010]"
             >
@@ -2042,18 +2090,22 @@ export const MessageThread: React.FC<MessageThreadProps> = ({
                   key={u.id}
                   type="button"
                   onClick={async () => {
-                    const res = await apiFetch<{ message: MessageItem }>('/api/v1/messages', {
-                      method: 'POST',
-                      body: JSON.stringify({
-                        conversationId: conversation.id,
-                        clientMessageId: crypto.randomUUID(),
-                        type: 'contact',
-                        content: `${u.displayName} (@${u.username})`,
-                        metadata: { userId: u.id, username: u.username, displayName: u.displayName },
-                      }),
-                    });
-                    upsertMessage(res.message);
-                    setShowContactPicker(false);
+                    try {
+                      const res = await apiFetch<{ message: MessageItem }>('/api/v1/messages', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          conversationId: conversation.id,
+                          clientMessageId: crypto.randomUUID(),
+                          type: 'contact',
+                          content: `${u.displayName} (@${u.username})`,
+                          metadata: { userId: u.id, username: u.username, displayName: u.displayName },
+                        }),
+                      });
+                      upsertMessage(res.message);
+                      setShowContactPicker(false);
+                    } catch (err) {
+                      pushToast({ title: 'Share failed', body: err instanceof Error ? err.message : 'Unable to share contact', tone: 'error' });
+                    }
                   }}
                   className="flex w-full items-center gap-2.5 rounded-lg p-2 text-left hover:bg-neutral-100 dark:hover:bg-[#101010]"
                 >

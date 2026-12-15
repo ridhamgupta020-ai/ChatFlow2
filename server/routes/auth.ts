@@ -10,6 +10,7 @@ import {
   isSafePublicHttpUrl,
   verifySecret,
 } from '../lib/crypto.ts';
+import { getFirebaseOAuthClientId, verifyFirebaseIdToken } from '../lib/firebaseToken.ts';
 import { createDistributedRateLimiter } from '../lib/ratelimit.ts';
 import {
   clearSessionCookie,
@@ -58,6 +59,72 @@ function createUserSession(params: {
   return { token: rawToken, sessionId, deviceId, expiresAt };
 }
 
+function ensureUniqueUsername(rawBase: string): string {
+  const db = getDb();
+  let cleaned = rawBase.toLowerCase().replace(/[^a-z0-9_]/g, '_').replace(/_+/g, '_').replace(/^_+|_+$/g, '');
+  if (cleaned.length < 3) {
+    cleaned = `user_${cleaned || 'cf'}`.slice(0, 16);
+  }
+  cleaned = cleaned.slice(0, 18);
+
+  for (let attempt = 0; attempt < 12; attempt++) {
+    const suffix = attempt === 0 ? `${crypto.randomInt(100, 999)}` : `${crypto.randomInt(1000, 99999)}`;
+    const candidate = `${cleaned}_${suffix}`.slice(0, 24);
+    const exists = db.prepare('SELECT 1 FROM users WHERE username = ?').get(candidate);
+    if (!exists) {
+      return candidate;
+    }
+  }
+  return `user_${crypto.randomUUID().replace(/-/g, '').slice(0, 14)}`;
+}
+
+function ensureUserProfileSynced(
+  userId: string,
+  options?: { displayName?: string; avatarUrl?: string | null; markOnline?: boolean },
+): void {
+  const db = getDb();
+  const nowIso = new Date().toISOString();
+  const qrToken = generateOpaqueToken(16);
+
+  const userRow = db
+    .prepare('SELECT username FROM users WHERE id = ?')
+    .get(userId) as { username: string } | undefined;
+  if (!userRow) return;
+
+  const fallbackDisplay = options?.displayName?.trim() || userRow.username;
+
+  db.prepare(
+    `INSERT INTO user_profiles (user_id, display_name, about, avatar_url, qr_code_token, last_seen_at, is_online, updated_at)
+     VALUES (?, ?, 'Hey there! I am using ChatFlow.', ?, ?, ?, ?, ?)
+     ON CONFLICT (user_id) DO NOTHING`,
+  ).run(
+    userId,
+    fallbackDisplay,
+    options?.avatarUrl ?? null,
+    qrToken,
+    nowIso,
+    options?.markOnline ? 1 : 0,
+    nowIso,
+  );
+
+  db.prepare(
+    `INSERT INTO user_settings (user_id, updated_at)
+     VALUES (?, ?)
+     ON CONFLICT (user_id) DO NOTHING`,
+  ).run(userId, nowIso);
+
+  if (options?.avatarUrl) {
+    db.prepare(
+      `UPDATE user_profiles SET avatar_url = COALESCE(avatar_url, ?), updated_at = ? WHERE user_id = ?`,
+    ).run(options.avatarUrl, nowIso, userId);
+  }
+  if (options?.markOnline) {
+    db.prepare(
+      `UPDATE user_profiles SET is_online = 1, last_seen_at = ?, updated_at = ? WHERE user_id = ?`,
+    ).run(nowIso, nowIso, userId);
+  }
+}
+
 function provisionNewUser(params: {
   authProvider: string;
   externalAuthId?: string | null;
@@ -66,6 +133,7 @@ function provisionNewUser(params: {
   username: string;
   displayName: string;
   passwordHash?: string | null;
+  avatarUrl?: string | null;
 }): string {
   const db = getDb();
   const nowIso = new Date().toISOString();
@@ -97,12 +165,15 @@ function provisionNewUser(params: {
     );
 
     db.prepare(
-      `INSERT INTO user_profiles (user_id, display_name, about, qr_code_token, last_seen_at, is_online, updated_at)
-       VALUES (?, ?, 'Hey there! I am using ChatFlow.', ?, ?, 1, ?)`,
-    ).run(userId, params.displayName.trim(), qrToken, nowIso, nowIso);
+      `INSERT INTO user_profiles (user_id, display_name, about, avatar_url, qr_code_token, last_seen_at, is_online, updated_at)
+       VALUES (?, ?, 'Hey there! I am using ChatFlow.', ?, ?, ?, 1, ?)
+       ON CONFLICT (user_id) DO NOTHING`,
+    ).run(userId, params.displayName.trim(), params.avatarUrl ?? null, qrToken, nowIso, nowIso);
 
     db.prepare(
-      `INSERT INTO user_settings (user_id, updated_at) VALUES (?, ?)`,
+      `INSERT INTO user_settings (user_id, updated_at)
+       VALUES (?, ?)
+       ON CONFLICT (user_id) DO NOTHING`,
     ).run(userId, nowIso);
 
     // Create Saved Notes (self-chat) conversation
@@ -127,6 +198,7 @@ function provisionNewUser(params: {
 }
 
 function getFullUserState(userId: string) {
+  ensureUserProfileSynced(userId);
   const db = getDb();
   const user = db
     .prepare(
@@ -409,10 +481,13 @@ authRouter.post('/phone/verify-otp', authLimiter, (req: Request, res: Response) 
     }
     userId = existingUser.id;
   } else {
+    const baseName = `user_${cleanPhone.replace(/\D/g, '').slice(-6)}`;
     const chosenUsername =
-      typeof username === 'string' && /^[a-zA-Z0-9_]{3,24}$/.test(username.trim())
+      typeof username === 'string' &&
+      /^[a-zA-Z0-9_]{3,24}$/.test(username.trim()) &&
+      !db.prepare('SELECT 1 FROM users WHERE username = ?').get(username.trim().toLowerCase())
         ? username.trim().toLowerCase()
-        : `user_${cleanPhone.replace(/\D/g, '').slice(-6)}_${crypto.randomInt(100, 999)}`;
+        : ensureUniqueUsername(baseName);
     const chosenDisplay =
       typeof displayName === 'string' && displayName.trim() ? displayName.trim() : chosenUsername;
 
@@ -454,6 +529,7 @@ authRouter.post('/google-exchange', authLimiter, async (req: Request, res: Respo
     email_verified?: boolean | string;
     name?: string;
     picture?: string;
+    aud?: string;
   }
 
   let profile: VerifiedGoogleProfile | null = null;
@@ -472,13 +548,22 @@ authRouter.post('/google-exchange', authLimiter, async (req: Request, res: Respo
     }
 
     if (!profile && typeof idToken === 'string' && idToken.trim()) {
-      const resp = await fetch(
-        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken.trim())}`,
-      );
-      if (resp.ok) {
-        const info = (await resp.json()) as VerifiedGoogleProfile;
-        if (info.sub) {
-          profile = info;
+      // 1. Try Firebase Auth ID token verification (used by Firebase signInWithPopup / signInWithRedirect)
+      const fbProfile = await verifyFirebaseIdToken(idToken.trim());
+      if (fbProfile && fbProfile.sub) {
+        profile = fbProfile;
+      } else {
+        // 2. Fallback to Google OAuth ID token verification
+        const resp = await fetch(
+          `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken.trim())}`,
+        );
+        if (resp.ok) {
+          const info = (await resp.json()) as VerifiedGoogleProfile;
+          const expectedClientId = getFirebaseOAuthClientId();
+          const audValid = !expectedClientId || !info.aud || info.aud === expectedClientId;
+          if (info.sub && audValid) {
+            profile = info;
+          }
         }
       }
     }
@@ -514,16 +599,14 @@ authRouter.post('/google-exchange', authLimiter, async (req: Request, res: Respo
       profile.sub,
       userId,
     );
-    if (safeAvatar) {
-      db.prepare(
-        `UPDATE user_profiles SET avatar_url = COALESCE(avatar_url, ?), updated_at = ? WHERE user_id = ?`,
-      ).run(safeAvatar, new Date().toISOString(), userId);
-    }
+    ensureUserProfileSynced(userId, {
+      displayName: profile.name?.trim(),
+      avatarUrl: safeAvatar,
+      markOnline: true,
+    });
   } else {
-    const baseName = (normalizedEmail?.split('@')[0] ?? 'user')
-      .replace(/[^a-zA-Z0-9_]/g, '_')
-      .slice(0, 18);
-    const chosenUsername = `${baseName}_${crypto.randomInt(100, 999)}`;
+    const baseName = normalizedEmail?.split('@')[0] ?? 'user';
+    const chosenUsername = ensureUniqueUsername(baseName);
     const displayName = profile.name?.trim() || chosenUsername;
 
     userId = provisionNewUser({
@@ -532,11 +615,8 @@ authRouter.post('/google-exchange', authLimiter, async (req: Request, res: Respo
       email: normalizedEmail,
       username: chosenUsername,
       displayName,
+      avatarUrl: safeAvatar,
     });
-
-    if (safeAvatar) {
-      db.prepare(`UPDATE user_profiles SET avatar_url = ? WHERE user_id = ?`).run(safeAvatar, userId);
-    }
   }
 
   const session = createUserSession({
@@ -607,17 +687,22 @@ authRouter.post('/supabase-exchange', authLimiter, async (req: Request, res: Res
       return;
     }
     userId = existing.id;
-    if (safeAvatar) {
-      db.prepare(
-        `UPDATE user_profiles SET avatar_url = COALESCE(avatar_url, ?), updated_at = ? WHERE user_id = ?`,
-      ).run(safeAvatar, new Date().toISOString(), userId);
-    }
+    const displayHint =
+      (supaUser.user_metadata?.full_name as string | undefined) ||
+      (supaUser.user_metadata?.name as string | undefined);
+    ensureUserProfileSynced(userId, {
+      displayName: displayHint,
+      avatarUrl: safeAvatar,
+      markOnline: true,
+    });
   } else {
-    const baseName = (supaUser.email?.split('@')[0] ?? 'user').replace(/[^a-zA-Z0-9_]/g, '_').slice(0, 18);
+    const baseName = supaUser.email?.split('@')[0] ?? 'user';
     const chosenUsername =
-      typeof username === 'string' && /^[a-zA-Z0-9_]{3,24}$/.test(username)
+      typeof username === 'string' &&
+      /^[a-zA-Z0-9_]{3,24}$/.test(username) &&
+      !db.prepare('SELECT 1 FROM users WHERE username = ?').get(username.toLowerCase())
         ? username.toLowerCase()
-        : `${baseName}_${crypto.randomInt(100, 999)}`;
+        : ensureUniqueUsername(baseName);
     const displayName =
       (supaUser.user_metadata?.full_name as string | undefined) ||
       (supaUser.user_metadata?.name as string | undefined) ||
@@ -630,11 +715,8 @@ authRouter.post('/supabase-exchange', authLimiter, async (req: Request, res: Res
       phone: supaUser.phone ?? null,
       username: chosenUsername,
       displayName,
+      avatarUrl: safeAvatar,
     });
-
-    if (safeAvatar) {
-      db.prepare(`UPDATE user_profiles SET avatar_url = ? WHERE user_id = ?`).run(safeAvatar, userId);
-    }
   }
 
   const session = createUserSession({

@@ -586,4 +586,330 @@ describe('ChatFlow Backend Integration & Security Suite', () => {
     ws1.close();
     ws2.close();
   });
+
+  it('persists validated chat wallpapers, supports custom photo uploads with magic-byte checks, and enforces owner access', async () => {
+    const owner = await registerUser('wp_owner', 'wp_owner@example.com');
+    const other = await registerUser('wp_other', 'wp_other@example.com');
+
+    // Preset + dimming + pattern overlay
+    const validPreset = await api<{ settings: { chatWallpaper: string } }>('/api/v1/settings', {
+      method: 'PATCH',
+      token: owner.token,
+      body: JSON.stringify({ chatWallpaper: 'midnight_dune;dim=30;pat=topo' }),
+    });
+    expect(validPreset.status).toBe(200);
+    expect(validPreset.data.settings.chatWallpaper).toBe('midnight_dune;dim=30;pat=topo');
+
+    // Custom hex color normalized
+    const validHex = await api<{ settings: { chatWallpaper: string } }>('/api/v1/settings', {
+      method: 'PATCH',
+      token: owner.token,
+      body: JSON.stringify({ chatWallpaper: 'solid:#1e293b;dim=15' }),
+    });
+    expect(validHex.status).toBe(200);
+    expect(validHex.data.settings.chatWallpaper).toBe('solid:#1E293B;dim=15');
+
+    // Unsafe / CSS-injection values rejected
+    const badWp = await api('/api/v1/settings', {
+      method: 'PATCH',
+      token: owner.token,
+      body: JSON.stringify({ chatWallpaper: 'https://evil.example/bg.png' }),
+    });
+    expect(badWp.status).toBe(400);
+
+    // Reject fake PNG upload
+    const fakeForm = new FormData();
+    fakeForm.append('wallpaper', new Blob([Buffer.from('not-really-a-png')], { type: 'image/png' }), 'fake.png');
+    const fakeUploadRes = await fetch(`${baseUrl}/api/v1/users/me/wallpaper`, {
+      method: 'POST',
+      headers: {
+        'X-Requested-With': 'ChatFlowTest',
+        Authorization: `Bearer ${owner.token}`,
+      },
+      body: fakeForm,
+    });
+    expect(fakeUploadRes.status).toBe(400);
+
+    // Accept valid PNG magic bytes
+    const validPngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+    const realForm = new FormData();
+    realForm.append('wallpaper', new Blob([validPngBytes], { type: 'image/png' }), 'bg.png');
+    const realUploadRes = await fetch(`${baseUrl}/api/v1/users/me/wallpaper`, {
+      method: 'POST',
+      headers: {
+        'X-Requested-With': 'ChatFlowTest',
+        Authorization: `Bearer ${owner.token}`,
+      },
+      body: realForm,
+    });
+    expect(realUploadRes.status).toBe(200);
+    const uploadedData = (await realUploadRes.json()) as { wallpaperUrl: string; chatWallpaper: string };
+    expect(uploadedData.wallpaperUrl).toMatch(/^\/api\/v1\/wallpapers\/.+\.png$/);
+    expect(uploadedData.chatWallpaper).toBe(`${uploadedData.wallpaperUrl};dim=25`);
+
+    // Owner can fetch uploaded wallpaper; other user is forbidden
+    const ownerFetch = await fetch(`${baseUrl}${uploadedData.wallpaperUrl}`, {
+      headers: { Authorization: `Bearer ${owner.token}` },
+    });
+    expect(ownerFetch.status).toBe(200);
+
+    const otherFetch = await fetch(`${baseUrl}${uploadedData.wallpaperUrl}`, {
+      headers: { Authorization: `Bearer ${other.token}` },
+    });
+    expect(otherFetch.status).toBe(403);
+
+    // Clean up test wallpaper file from disk
+    const fsMod = await import('node:fs');
+    const pathMod = await import('node:path');
+    const fileName = pathMod.basename(uploadedData.wallpaperUrl);
+    const savedPath = pathMod.resolve(process.cwd(), 'data', 'wallpapers', fileName);
+    if (fsMod.existsSync(savedPath)) {
+      fsMod.unlinkSync(savedPath);
+    }
+  });
+
+  it('verifies two-account registration, user discovery privacy/self-exclusion, duplicate-chat prevention, live messaging, and search rate limiting', async () => {
+    // 0. Unauthenticated user discovery is rejected
+    const unauthSearch = await api('/api/v1/users/search?q=alice');
+    expect(unauthSearch.status).toBe(401);
+
+    // 1. Register two separate accounts + one blocked account and confirm single profile sync
+    const alice = await registerUser('alice_flow_1', 'alice_flow@example.com');
+    const bob = await registerUser('bob_flow_2', 'bob_flow@example.com');
+    const blockedUser = await registerUser('charlie_block_3', 'charlie_block@example.com');
+
+    const { getDb } = await import('../server/db/database');
+    const profileCount = getDb()
+      .prepare('SELECT COUNT(*) AS c FROM user_profiles WHERE user_id = ?')
+      .get(alice.userId) as { c: number };
+    expect(profileCount.c).toBe(1);
+
+    // 2. Partial, case-insensitive search by username (with @) and display name
+    const byHandle = await api<{ users: Array<Record<string, unknown>> }>(
+      '/api/v1/users/search?q=%40BOB_FL',
+      { token: alice.token },
+    );
+    expect(byHandle.status).toBe(200);
+    expect(byHandle.data.users).toHaveLength(1);
+    expect(byHandle.data.users[0].username).toBe('bob_flow_2');
+    // Never expose private credentials or email/phone/qrCodeToken
+    expect(byHandle.data.users[0].email).toBeUndefined();
+    expect(byHandle.data.users[0].phone).toBeUndefined();
+    expect(byHandle.data.users[0].passwordHash).toBeUndefined();
+    expect(byHandle.data.users[0].qrCodeToken).toBeUndefined();
+
+    const byDisplayName = await api<{ users: Array<{ username: string }> }>(
+      '/api/v1/users/search?q=display%20bob',
+      { token: alice.token },
+    );
+    expect(byDisplayName.status).toBe(200);
+    expect(byDisplayName.data.users.map((u) => u.username)).toEqual(['bob_flow_2']);
+
+    // 3. Authenticated user is ALWAYS excluded from user discovery
+    const searchOwn = await api<{ users: Array<{ id: string }> }>(
+      '/api/v1/users/search?q=alice_flow_1',
+      { token: alice.token },
+    );
+    expect(searchOwn.status).toBe(200);
+    expect(searchOwn.data.users.some((u) => u.id === alice.userId)).toBe(false);
+
+    // 4. Respects user privacy & blocked-user settings in both directions
+    await api('/api/v1/settings', {
+      method: 'PATCH',
+      token: bob.token,
+      body: JSON.stringify({
+        aboutVisibility: 'nobody',
+        onlineVisibility: 'nobody',
+        profilePhotoVisibility: 'nobody',
+      }),
+    });
+    const privacySearch = await api<{
+      users: Array<{ about: string | null; avatarUrl: string | null; isOnline: boolean; lastSeenAt: string | null }>;
+    }>('/api/v1/users/search?q=bob_flow_2', { token: alice.token });
+    expect(privacySearch.status).toBe(200);
+    expect(privacySearch.data.users[0].about).toBeNull();
+    expect(privacySearch.data.users[0].avatarUrl).toBeNull();
+    expect(privacySearch.data.users[0].isOnline).toBe(false);
+
+    await api(`/api/v1/users/${blockedUser.userId}/block`, { method: 'POST', token: alice.token });
+    const blockedByMeSearch = await api<{ users: Array<{ id: string }> }>(
+      '/api/v1/users/search?q=charlie_block_3',
+      { token: alice.token },
+    );
+    expect(blockedByMeSearch.data.users).toHaveLength(0);
+    const blockedMeSearch = await api<{ users: Array<{ id: string }> }>(
+      '/api/v1/users/search?q=alice_flow_1',
+      { token: blockedUser.token },
+    );
+    expect(blockedMeSearch.data.users).toHaveLength(0);
+
+    // 5. Open direct conversation and prevent duplicates even under concurrent requests
+    const [convA, convB] = await Promise.all([
+      api<{ conversation: { id: string; type: string } }>('/api/v1/conversations/direct', {
+        method: 'POST',
+        token: alice.token,
+        body: JSON.stringify({ targetUserId: bob.userId }),
+      }),
+      api<{ conversation: { id: string; type: string } }>('/api/v1/conversations/direct', {
+        method: 'POST',
+        token: bob.token,
+        body: JSON.stringify({ targetUserId: alice.userId }),
+      }),
+    ]);
+    expect([200, 201]).toContain(convA.status);
+    expect([200, 201]).toContain(convB.status);
+    expect(convA.data.conversation.id).toBe(convB.data.conversation.id);
+    const convId = convA.data.conversation.id;
+
+    // 6. Real-time messaging and persistence across both accounts
+    const wsAlice = new WebSocket(`${wsBaseUrl}/ws?token=${encodeURIComponent(alice.token)}`);
+    const wsBob = new WebSocket(`${wsBaseUrl}/ws?token=${encodeURIComponent(bob.token)}`);
+    await Promise.all([
+      new Promise<void>((r) => wsAlice.once('open', () => r())),
+      new Promise<void>((r) => wsBob.once('open', () => r())),
+    ]);
+
+    const bobReceives = new Promise<{ payload: { content: string } }>((resolve) => {
+      wsBob.on('message', (raw) => {
+        const evt = JSON.parse(raw.toString()) as { type: string; payload: { content: string; conversationId?: string } };
+        if (evt.type === 'message.created' && evt.payload.conversationId === convId) {
+          resolve(evt);
+        }
+      });
+    });
+
+    const sentMsg = await api<{ message: { id: string } }>('/api/v1/messages', {
+      method: 'POST',
+      token: alice.token,
+      body: JSON.stringify({
+        conversationId: convId,
+        clientMessageId: crypto.randomUUID(),
+        content: 'Hello Bob from Alice!',
+      }),
+    });
+    expect(sentMsg.status).toBe(201);
+    expect((await bobReceives).payload.content).toBe('Hello Bob from Alice!');
+
+    const historyRes = await api<{ messages: Array<{ content: string }> }>(
+      `/api/v1/conversations/${convId}/messages`,
+      { token: bob.token },
+    );
+    expect(historyRes.status).toBe(200);
+    expect(historyRes.data.messages.some((m) => m.content === 'Hello Bob from Alice!')).toBe(true);
+
+    wsAlice.close();
+    wsBob.close();
+
+    // 7. Search rate limiting & stale Redis session eviction
+    const { setRedisClientForTests, resetRedisClientForTests, redisKeys } = await import('../server/lib/redis');
+    const { hashToken } = await import('../server/lib/crypto');
+    const fakeStore = new Map<string, string>();
+    setRedisClientForTests({
+      ping: async () => 'PONG',
+      get: async <T>(k: string) => (fakeStore.get(k) ?? null) as T | null,
+      set: async (k: string, v: unknown) => {
+        fakeStore.set(k, typeof v === 'string' ? v : JSON.stringify(v));
+        return 'OK';
+      },
+      del: async (...keys: string[]) => {
+        let n = 0;
+        for (const k of keys) {
+          if (fakeStore.delete(k)) n += 1;
+        }
+        return n;
+      },
+      sadd: async () => 1,
+      srem: async () => 1,
+      smembers: async <T extends unknown[]>() => [] as unknown as T,
+      expire: async () => 1,
+      evalsha: (async () => null) as unknown as import('../server/lib/redis').RedisLike['evalsha'],
+    });
+
+    try {
+      const ghostToken = 'ghost-session-token-1234567890';
+      const ghostHash = hashToken(ghostToken);
+      fakeStore.set(
+        redisKeys.session(ghostHash),
+        JSON.stringify({
+          id: 'nonexistent-user-id',
+          username: 'ghost_user',
+          email: null,
+          phone: null,
+          role: 'user',
+          sessionId: 'nonexistent-session-id',
+          deviceId: null,
+        }),
+      );
+
+      const ghostRes = await api('/api/v1/conversations', { token: ghostToken });
+      expect(ghostRes.status).toBe(401);
+      expect(fakeStore.has(redisKeys.session(ghostHash))).toBe(false);
+
+      // Search rate limiter headers emitted when enabled
+      process.env.ENABLE_TEST_RATE_LIMIT = 'true';
+      const rlRes = await fetch(`${baseUrl}/api/v1/users/search?q=bob`, {
+        headers: { Authorization: `Bearer ${alice.token}` },
+      });
+      expect(rlRes.status).toBe(200);
+      expect(rlRes.headers.get('X-RateLimit-Limit')).toBe('60');
+    } finally {
+      delete process.env.ENABLE_TEST_RATE_LIMIT;
+      resetRedisClientForTests();
+    }
+  });
+
+  it('emits same-origin-allow-popups COOP header and verifies signed Firebase ID tokens strictly', async () => {
+    const healthRes = await fetch(`${baseUrl}/api/v1/health`);
+    expect(healthRes.status).toBe(200);
+    expect(healthRes.headers.get('cross-origin-opener-policy')).toBe('same-origin-allow-popups');
+
+    const { verifySignedJwtWithCert } = await import('../server/lib/firebaseToken');
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const pubPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const certs = { 'test-kid-1': pubPem };
+
+    const signJwt = (payload: Record<string, unknown>, kid = 'test-kid-1') => {
+      const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid })).toString('base64url');
+      const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+      const signer = crypto.createSign('RSA-SHA256');
+      signer.update(`${header}.${body}`);
+      signer.end();
+      const sig = signer.sign(privateKey).toString('base64url');
+      return `${header}.${body}.${sig}`;
+    };
+
+    const now = Math.floor(Date.now() / 1000);
+    const validToken = signJwt({
+      iss: 'https://securetoken.google.com/my-proj',
+      aud: 'my-proj',
+      sub: 'firebase-uid-123',
+      email: 'alice@example.com',
+      email_verified: true,
+      name: 'Alice Google',
+      iat: now - 30,
+      auth_time: now - 30,
+      exp: now + 3600,
+    });
+
+    const verified = verifySignedJwtWithCert(validToken, certs, 'my-proj', now);
+    expect(verified).toEqual({
+      sub: 'firebase-uid-123',
+      email: 'alice@example.com',
+      email_verified: true,
+      name: 'Alice Google',
+      picture: undefined,
+    });
+
+    // Reject expired, wrong audience, wrong issuer, or tampered signature
+    const expiredToken = signJwt({
+      iss: 'https://securetoken.google.com/my-proj',
+      aud: 'my-proj',
+      sub: 'firebase-uid-123',
+      iat: now - 7200,
+      exp: now - 10,
+    });
+    expect(verifySignedJwtWithCert(expiredToken, certs, 'my-proj', now)).toBeNull();
+    expect(verifySignedJwtWithCert(validToken, certs, 'other-proj', now)).toBeNull();
+    expect(verifySignedJwtWithCert(`${validToken}tamper`, certs, 'my-proj', now)).toBeNull();
+  });
 });

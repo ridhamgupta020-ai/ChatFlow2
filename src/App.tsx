@@ -28,7 +28,7 @@ import { RightInfoPanel } from './components/RightInfoPanel';
 import { SettingsAndProfileView } from './components/SettingsAndProfileView';
 import { StarredView } from './components/StarredView';
 import { StatusView } from './components/StatusView';
-import { apiFetch, setInMemoryToken } from './lib/api';
+import { ApiError, apiFetch, setInMemoryToken } from './lib/api';
 import {
   cacheConversations,
   clearAllOfflinePrivateData,
@@ -117,6 +117,8 @@ function ChatFlowShell() {
               window.location.origin,
             );
             window.close();
+          } else if (!cancelled) {
+            window.history.replaceState({}, '', `/?auth_error=${encodeURIComponent(oauthError)}`);
           }
           return;
         }
@@ -153,17 +155,26 @@ function ChatFlowShell() {
           setUser(ex.user);
           wsClient.connect();
           window.history.replaceState({}, '', '/');
+        } else if (!cancelled) {
+          window.history.replaceState(
+            {},
+            '',
+            `/?auth_error=${encodeURIComponent('Google Sign-In did not return an active session. Please try again.')}`,
+          );
         }
       } catch (err) {
+        const message = err instanceof Error ? err.message : 'Google Sign-In callback failed';
         if (window.opener) {
           window.opener.postMessage(
             {
               type: 'CHATFLOW_SUPABASE_OAUTH',
-              error: err instanceof Error ? err.message : 'Google Sign-In callback failed',
+              error: message,
             },
             window.location.origin,
           );
           window.close();
+        } else if (!cancelled) {
+          window.history.replaceState({}, '', `/?auth_error=${encodeURIComponent(message)}`);
         }
       } finally {
         if (!cancelled) setAuthChecked(true);
@@ -235,7 +246,16 @@ function ChatFlowShell() {
           setConversations(res.conversations);
           void cacheConversations(res.conversations);
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 404)) {
+          if (!cancelled) {
+            wsClient.disconnect();
+            setInMemoryToken(null);
+            void clearAllOfflinePrivateData();
+            resetOnLogout();
+          }
+          return;
+        }
         const cached = await loadCachedConversations();
         if (!cancelled && cached.length > 0) {
           setConversations(cached);
@@ -249,7 +269,7 @@ function ChatFlowShell() {
     return () => {
       cancelled = true;
     };
-  }, [user?.id, setConversations]);
+  }, [user?.id, setConversations, resetOnLogout]);
 
   // Auto-dismiss toasts
   useEffect(() => {

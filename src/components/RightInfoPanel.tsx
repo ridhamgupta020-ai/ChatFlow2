@@ -90,21 +90,28 @@ export const RightInfoPanel: React.FC<{
   };
 
   const handleExport = async (format: 'txt' | 'json') => {
-    const token = getInMemoryToken();
-    const res = await fetch(`/api/v1/conversations/${conversation.id}/export?format=${format}`, {
-      credentials: 'include',
-      headers: {
-        'X-Requested-With': 'ChatFlow',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-    });
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `chatflow-${conversation.title.replace(/\s+/g, '_')}.${format}`;
-    a.click();
-    URL.revokeObjectURL(url);
+    try {
+      const token = getInMemoryToken();
+      const res = await fetch(`/api/v1/conversations/${conversation.id}/export?format=${format}`, {
+        credentials: 'include',
+        headers: {
+          'X-Requested-With': 'ChatFlow',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+      });
+      if (!res.ok) {
+        throw new Error(`Export failed (${res.status})`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `chatflow-${conversation.title.replace(/\s+/g, '_')}.${format}`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      pushToast({ title: 'Export failed', body: err instanceof Error ? err.message : 'Unable to export conversation', tone: 'error' });
+    }
   };
 
   return (
@@ -218,11 +225,15 @@ export const RightInfoPanel: React.FC<{
           <select
             value={conversation.disappearingSeconds}
             onChange={async (e) => {
-              await apiFetch(`/api/v1/conversations/${conversation.id}/disappearing`, {
-                method: 'PATCH',
-                body: JSON.stringify({ seconds: Number(e.target.value) }),
-              });
-              void loadData();
+              try {
+                await apiFetch(`/api/v1/conversations/${conversation.id}/disappearing`, {
+                  method: 'PATCH',
+                  body: JSON.stringify({ seconds: Number(e.target.value) }),
+                });
+                void loadData();
+              } catch (err) {
+                pushToast({ title: 'Update failed', body: err instanceof Error ? err.message : 'Error', tone: 'error' });
+              }
             }}
             className="rounded border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-[#181818] px-2 py-1 text-xs"
           >
@@ -301,11 +312,15 @@ export const RightInfoPanel: React.FC<{
                   type="checkbox"
                   checked={groupDetails.group.announcementsOnly}
                   onChange={async (e) => {
-                    await apiFetch(`/api/v1/groups/${conversation.id}`, {
-                      method: 'PATCH',
-                      body: JSON.stringify({ announcementsOnly: e.target.checked }),
-                    });
-                    void loadData();
+                    try {
+                      await apiFetch(`/api/v1/groups/${conversation.id}`, {
+                        method: 'PATCH',
+                        body: JSON.stringify({ announcementsOnly: e.target.checked }),
+                      });
+                      void loadData();
+                    } catch (err) {
+                      pushToast({ title: 'Update failed', body: err instanceof Error ? err.message : 'Error', tone: 'error' });
+                    }
                   }}
                   className="accent-[#FF6B35]"
                 />
@@ -316,11 +331,15 @@ export const RightInfoPanel: React.FC<{
                   type="checkbox"
                   checked={groupDetails.group.requireAdminApproval}
                   onChange={async (e) => {
-                    await apiFetch(`/api/v1/groups/${conversation.id}`, {
-                      method: 'PATCH',
-                      body: JSON.stringify({ requireAdminApproval: e.target.checked }),
-                    });
-                    void loadData();
+                    try {
+                      await apiFetch(`/api/v1/groups/${conversation.id}`, {
+                        method: 'PATCH',
+                        body: JSON.stringify({ requireAdminApproval: e.target.checked }),
+                      });
+                      void loadData();
+                    } catch (err) {
+                      pushToast({ title: 'Update failed', body: err instanceof Error ? err.message : 'Error', tone: 'error' });
+                    }
                   }}
                   className="accent-[#FF6B35]"
                 />
@@ -331,8 +350,12 @@ export const RightInfoPanel: React.FC<{
                 <button
                   type="button"
                   onClick={async () => {
-                    await apiFetch(`/api/v1/groups/${conversation.id}/invites`, { method: 'POST' });
-                    void loadData();
+                    try {
+                      await apiFetch(`/api/v1/groups/${conversation.id}/invites`, { method: 'POST' });
+                      void loadData();
+                    } catch (err) {
+                      pushToast({ title: 'Invite error', body: err instanceof Error ? err.message : 'Error', tone: 'error' });
+                    }
                   }}
                   className="flex items-center gap-1.5 text-[#FF6B35] font-medium"
                 >
@@ -355,10 +378,14 @@ export const RightInfoPanel: React.FC<{
                       <button
                         type="button"
                         onClick={async () => {
-                          await apiFetch(`/api/v1/groups/${conversation.id}/invites/${inv.id}/revoke`, {
-                            method: 'POST',
-                          });
-                          void loadData();
+                          try {
+                            await apiFetch(`/api/v1/groups/${conversation.id}/invites/${inv.id}/revoke`, {
+                              method: 'POST',
+                            });
+                            void loadData();
+                          } catch (err) {
+                            pushToast({ title: 'Revoke failed', body: err instanceof Error ? err.message : 'Error', tone: 'error' });
+                          }
                         }}
                         className="text-red-500"
                       >
@@ -380,10 +407,14 @@ export const RightInfoPanel: React.FC<{
                       setAddCandidates([]);
                       return;
                     }
-                    const res = await apiFetch<{ users: PublicUser[] }>(
-                      `/api/v1/users/search?q=${encodeURIComponent(e.target.value)}`,
-                    );
-                    setAddCandidates(res.users);
+                    try {
+                      const res = await apiFetch<{ users: PublicUser[] }>(
+                        `/api/v1/users/search?q=${encodeURIComponent(e.target.value)}`,
+                      );
+                      setAddCandidates(res.users);
+                    } catch {
+                      setAddCandidates([]);
+                    }
                   }}
                   placeholder="Add member by username..."
                   className="w-full rounded border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-[#101010] px-2 py-1"
@@ -430,11 +461,15 @@ export const RightInfoPanel: React.FC<{
                     <button
                       type="button"
                       onClick={async () => {
-                        await apiFetch(`/api/v1/groups/${conversation.id}/join-requests/${jr.id}`, {
-                          method: 'POST',
-                          body: JSON.stringify({ decision: 'approved' }),
-                        });
-                        void loadData();
+                        try {
+                          await apiFetch(`/api/v1/groups/${conversation.id}/join-requests/${jr.id}`, {
+                            method: 'POST',
+                            body: JSON.stringify({ decision: 'approved' }),
+                          });
+                          void loadData();
+                        } catch (err) {
+                          pushToast({ title: 'Action failed', body: err instanceof Error ? err.message : 'Error', tone: 'error' });
+                        }
                       }}
                       className="text-emerald-600 font-medium"
                     >
@@ -443,11 +478,15 @@ export const RightInfoPanel: React.FC<{
                     <button
                       type="button"
                       onClick={async () => {
-                        await apiFetch(`/api/v1/groups/${conversation.id}/join-requests/${jr.id}`, {
-                          method: 'POST',
-                          body: JSON.stringify({ decision: 'rejected' }),
-                        });
-                        void loadData();
+                        try {
+                          await apiFetch(`/api/v1/groups/${conversation.id}/join-requests/${jr.id}`, {
+                            method: 'POST',
+                            body: JSON.stringify({ decision: 'rejected' }),
+                          });
+                          void loadData();
+                        } catch (err) {
+                          pushToast({ title: 'Action failed', body: err instanceof Error ? err.message : 'Error', tone: 'error' });
+                        }
                       }}
                       className="text-red-500"
                     >
@@ -475,11 +514,15 @@ export const RightInfoPanel: React.FC<{
                     <button
                       type="button"
                       onClick={async () => {
-                        await apiFetch(`/api/v1/groups/${conversation.id}/members/${m.user!.id}/role`, {
-                          method: 'PATCH',
-                          body: JSON.stringify({ role: m.role === 'admin' ? 'member' : 'admin' }),
-                        });
-                        void loadData();
+                        try {
+                          await apiFetch(`/api/v1/groups/${conversation.id}/members/${m.user!.id}/role`, {
+                            method: 'PATCH',
+                            body: JSON.stringify({ role: m.role === 'admin' ? 'member' : 'admin' }),
+                          });
+                          void loadData();
+                        } catch (err) {
+                          pushToast({ title: 'Action failed', body: err instanceof Error ? err.message : 'Error', tone: 'error' });
+                        }
                       }}
                       className="text-[11px] text-[#FF6B35]"
                     >
@@ -490,11 +533,15 @@ export const RightInfoPanel: React.FC<{
                         type="button"
                         title="Transfer Ownership"
                         onClick={async () => {
-                          await apiFetch(`/api/v1/groups/${conversation.id}/transfer-ownership`, {
-                            method: 'POST',
-                            body: JSON.stringify({ newOwnerId: m.user!.id }),
-                          });
-                          void loadData();
+                          try {
+                            await apiFetch(`/api/v1/groups/${conversation.id}/transfer-ownership`, {
+                              method: 'POST',
+                              body: JSON.stringify({ newOwnerId: m.user!.id }),
+                            });
+                            void loadData();
+                          } catch (err) {
+                            pushToast({ title: 'Transfer failed', body: err instanceof Error ? err.message : 'Error', tone: 'error' });
+                          }
                         }}
                         className="text-amber-500"
                       >
@@ -504,10 +551,14 @@ export const RightInfoPanel: React.FC<{
                     <button
                       type="button"
                       onClick={async () => {
-                        await apiFetch(`/api/v1/groups/${conversation.id}/members/${m.user!.id}`, {
-                          method: 'DELETE',
-                        });
-                        void loadData();
+                        try {
+                          await apiFetch(`/api/v1/groups/${conversation.id}/members/${m.user!.id}`, {
+                            method: 'DELETE',
+                          });
+                          void loadData();
+                        } catch (err) {
+                          pushToast({ title: 'Action failed', body: err instanceof Error ? err.message : 'Error', tone: 'error' });
+                        }
                       }}
                       className="text-red-500 text-[11px]"
                     >
@@ -523,10 +574,14 @@ export const RightInfoPanel: React.FC<{
             <button
               type="button"
               onClick={async () => {
-                await apiFetch(`/api/v1/groups/${conversation.id}/members/${user?.id}`, {
-                  method: 'DELETE',
-                });
-                onClose();
+                try {
+                  await apiFetch(`/api/v1/groups/${conversation.id}/members/${user?.id}`, {
+                    method: 'DELETE',
+                  });
+                  onClose();
+                } catch (err) {
+                  pushToast({ title: 'Action failed', body: err instanceof Error ? err.message : 'Error', tone: 'error' });
+                }
               }}
               className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-red-300 dark:border-red-900 py-2 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
             >
@@ -542,15 +597,19 @@ export const RightInfoPanel: React.FC<{
           <button
             type="button"
             onClick={async () => {
-              if (conversation.peer!.isContact) {
-                await apiFetch(`/api/v1/contacts/${conversation.peer!.id}`, { method: 'DELETE' });
-                pushToast({ title: 'Removed contact', body: conversation.peer!.displayName, tone: 'info' });
-              } else {
-                await apiFetch('/api/v1/contacts', {
-                  method: 'POST',
-                  body: JSON.stringify({ userId: conversation.peer!.id }),
-                });
-                pushToast({ title: 'Added to contacts', body: conversation.peer!.displayName, tone: 'success' });
+              try {
+                if (conversation.peer!.isContact) {
+                  await apiFetch(`/api/v1/contacts/${conversation.peer!.id}`, { method: 'DELETE' });
+                  pushToast({ title: 'Removed contact', body: conversation.peer!.displayName, tone: 'info' });
+                } else {
+                  await apiFetch('/api/v1/contacts', {
+                    method: 'POST',
+                    body: JSON.stringify({ userId: conversation.peer!.id }),
+                  });
+                  pushToast({ title: 'Added to contacts', body: conversation.peer!.displayName, tone: 'success' });
+                }
+              } catch (err) {
+                pushToast({ title: 'Contact update failed', body: err instanceof Error ? err.message : 'Error', tone: 'error' });
               }
             }}
             className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 hover:bg-neutral-100 dark:hover:bg-[#181818]"
@@ -562,15 +621,19 @@ export const RightInfoPanel: React.FC<{
           <button
             type="button"
             onClick={async () => {
-              const isBlocked = conversation.peer!.isBlockedByMe;
-              await apiFetch(`/api/v1/users/${conversation.peer!.id}/block`, {
-                method: isBlocked ? 'DELETE' : 'POST',
-              });
-              pushToast({
-                title: isBlocked ? 'User unblocked' : 'User blocked',
-                body: conversation.peer!.displayName,
-                tone: 'info',
-              });
+              try {
+                const isBlocked = conversation.peer!.isBlockedByMe;
+                await apiFetch(`/api/v1/users/${conversation.peer!.id}/block`, {
+                  method: isBlocked ? 'DELETE' : 'POST',
+                });
+                pushToast({
+                  title: isBlocked ? 'User unblocked' : 'User blocked',
+                  body: conversation.peer!.displayName,
+                  tone: 'info',
+                });
+              } catch (err) {
+                pushToast({ title: 'Action failed', body: err instanceof Error ? err.message : 'Error', tone: 'error' });
+              }
             }}
             className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
           >
@@ -581,16 +644,20 @@ export const RightInfoPanel: React.FC<{
           <button
             type="button"
             onClick={async () => {
-              await apiFetch('/api/v1/reports', {
-                method: 'POST',
-                body: JSON.stringify({
-                  targetUserId: conversation.peer!.id,
-                  targetConversationId: conversation.id,
-                  category: 'abuse_or_spam',
-                  details: 'Reported from conversation panel',
-                }),
-              });
-              pushToast({ title: 'Report submitted', body: 'Moderation team will review this report.', tone: 'success' });
+              try {
+                await apiFetch('/api/v1/reports', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    targetUserId: conversation.peer!.id,
+                    targetConversationId: conversation.id,
+                    category: 'abuse_or_spam',
+                    details: 'Reported from conversation panel',
+                  }),
+                });
+                pushToast({ title: 'Report submitted', body: 'Moderation team will review this report.', tone: 'success' });
+              } catch (err) {
+                pushToast({ title: 'Report failed', body: err instanceof Error ? err.message : 'Error', tone: 'error' });
+              }
             }}
             className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
           >

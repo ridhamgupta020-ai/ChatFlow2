@@ -2,7 +2,7 @@ import http from 'node:http';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { getDb, initDatabase } from './server/db/database.ts';
+import { getDb, initDatabase, verifyDatabaseHealth } from './server/db/database.ts';
 import { isSupabaseConfigured } from './server/db/supabaseClient.ts';
 import { invalidateConversationCaches, pingRedis } from './server/lib/redis.ts';
 import authRouter from './server/routes/auth.ts';
@@ -21,10 +21,12 @@ export function createApp() {
   const app = express();
   app.set('trust proxy', 1);
 
-  // Security headers (allow iframe embedding in AI Studio preview without X-Frame-Options: DENY)
+  // Security headers (allow iframe embedding in AI Studio preview without X-Frame-Options: DENY,
+  // and allow OAuth popups to preserve window.opener communication)
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
     next();
   });
 
@@ -67,10 +69,11 @@ export function createApp() {
 
   // Health & OpenAPI Spec
   app.get('/api/v1/health', async (_req, res) => {
-    const redisHealth = await pingRedis();
-    res.json({
-      status: 'ok',
+    const [redisHealth, dbHealth] = await Promise.all([pingRedis(), Promise.resolve(verifyDatabaseHealth())]);
+    res.status(dbHealth.connected ? 200 : 503).json({
+      status: dbHealth.connected ? 'ok' : 'degraded',
       service: 'ChatFlow',
+      database: dbHealth,
       supabaseConnected: isSupabaseConfigured(),
       redis: {
         provider: redisHealth.provider,

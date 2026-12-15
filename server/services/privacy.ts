@@ -143,6 +143,27 @@ export function getSanitizedUserProfile(
   };
 }
 
+export function canViewerSeePresence(targetUserId: string, viewerUserId: string): boolean {
+  if (targetUserId === viewerUserId) return true;
+  if (isBlockedBetween(viewerUserId, targetUserId).anyBlocked) return false;
+
+  const db = getDb();
+  const viewerSettings = db
+    .prepare('SELECT last_seen_visibility FROM user_settings WHERE user_id = ?')
+    .get(viewerUserId) as { last_seen_visibility: string } | undefined;
+  if (viewerSettings?.last_seen_visibility === 'nobody') return false;
+
+  const targetSettings = db
+    .prepare('SELECT last_seen_visibility, online_visibility FROM user_settings WHERE user_id = ?')
+    .get(targetUserId) as { last_seen_visibility: string; online_visibility: string } | undefined;
+  if (!targetSettings) return false;
+
+  return (
+    passesVisibilityRule(targetSettings.last_seen_visibility, targetUserId, viewerUserId) &&
+    passesVisibilityRule(targetSettings.online_visibility, targetUserId, viewerUserId)
+  );
+}
+
 export function canAddUserToGroup(targetUserId: string, inviterUserId: string): boolean {
   if (targetUserId === inviterUserId) return true;
   const blockInfo = isBlockedBetween(inviterUserId, targetUserId);

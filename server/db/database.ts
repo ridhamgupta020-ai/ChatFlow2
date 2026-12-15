@@ -524,7 +524,32 @@ function applyMigrations(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_notifications_user_unread ON notifications (user_id, is_read, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_calls_started ON calls (started_at DESC);
     CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs (created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username));
+    CREATE INDEX IF NOT EXISTS idx_profiles_display_lower ON user_profiles (LOWER(display_name));
+    CREATE INDEX IF NOT EXISTS idx_blocked_reverse ON blocked_users (blocked_id, blocker_id);
   `);
+}
+
+export function verifyDatabaseHealth(): { connected: boolean; writable: boolean } {
+  try {
+    const db = getDb();
+    const row = db
+      .prepare(
+        `SELECT 1 AS ok
+         FROM sqlite_master
+         WHERE type = 'table' AND name IN ('users', 'user_profiles', 'user_settings', 'conversations', 'messages')`,
+      )
+      .all() as Array<{ ok: number }>;
+    const hasCoreTables = row.length === 5;
+    // Check read-only pragma to confirm writable permissions
+    const ro = db.prepare('PRAGMA query_only').get() as { query_only: number } | undefined;
+    return {
+      connected: hasCoreTables,
+      writable: hasCoreTables && Number(ro?.query_only ?? 0) === 0,
+    };
+  } catch {
+    return { connected: false, writable: false };
+  }
 }
 
 let lastSeq = 0;

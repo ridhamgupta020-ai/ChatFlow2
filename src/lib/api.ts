@@ -31,11 +31,38 @@ export async function apiFetch<T = unknown>(
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(path, {
-    ...init,
-    headers,
-    credentials: 'include',
-  });
+  const method = (init.method ?? 'GET').toUpperCase();
+  const canRetry = method === 'GET' || method === 'HEAD';
+
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...init,
+      headers,
+      credentials: 'include',
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
+    if (canRetry && !init.signal?.aborted) {
+      await new Promise((r) => setTimeout(r, 400));
+      try {
+        res = await fetch(path, {
+          ...init,
+          headers,
+          credentials: 'include',
+        });
+      } catch (retryErr) {
+        if (retryErr instanceof DOMException && retryErr.name === 'AbortError') {
+          throw retryErr;
+        }
+        throw new ApiError('Unable to reach server. Please check your connection and try again.', 0);
+      }
+    } else {
+      throw new ApiError('Unable to reach server. Please check your connection and try again.', 0);
+    }
+  }
 
   const text = await res.text();
   let data: Record<string, unknown> = {};

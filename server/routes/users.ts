@@ -5,6 +5,7 @@ import { Router, type Response } from 'express';
 import multer from 'multer';
 import { getDb } from '../db/database.ts';
 import { isAllowedMimeType, validateFileMagicBytes } from '../lib/crypto.ts';
+import { createDistributedRateLimiter } from '../lib/ratelimit.ts';
 import {
   getCachedUserProfile,
   getUserPresenceRedis,
@@ -13,36 +14,137 @@ import {
   setCachedUserProfile,
 } from '../lib/redis.ts';
 import { requireAuth, writeAuditLog, type AuthRequest } from '../middleware/auth.ts';
-import { getSanitizedUserProfile } from '../services/privacy.ts';
+import { canViewerSeePresence, getSanitizedUserProfile } from '../services/privacy.ts';
 import { emitToUsers } from '../ws/bus.ts';
 
 const usersRouter = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } });
+const searchLimiter = createDistributedRateLimiter({
+  prefix: 'user-search',
+  maxRequests: 60,
+  window: '1 m',
+  windowMs: 60_000,
+});
+
+const VALID_WALLPAPER_PRESETS = new Set([
+  'default',
+  'obsidian',
+  'linen',
+  'midnight_dune',
+  'sage_plaster',
+  'solid_dark',
+  'slate_navy',
+  'espresso',
+  'deep_forest',
+  'soft_sand',
+  'mist_gray',
+  'pattern_doodle',
+  'pattern_grid',
+  'pattern_topo',
+  'pattern_dots',
+]);
+
+const VALID_WALLPAPER_PATTERNS = new Set(['none', 'doodle', 'grid', 'topo', 'dots']);
+
+export function sanitizeChatWallpaper(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 200) {
+    return null;
+  }
+  const parts = trimmed.split(';').map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0 || parts.length > 3) {
+    return null;
+  }
+
+  const base = parts[0];
+  let normalizedBase: string | null = null;
+  if (VALID_WALLPAPER_PRESETS.has(base)) {
+    normalizedBase = base;
+  } else if (/^solid:#[0-9a-fA-F]{6}$/.test(base)) {
+    normalizedBase = `solid:${base.slice(6).toUpperCase()}`;
+  } else if (/^\/api\/v1\/wallpapers\/[a-zA-Z0-9_-]+\.(jpg|jpeg|png|webp)$/.test(base)) {
+    normalizedBase = base;
+  }
+
+  if (!normalizedBase) {
+    return null;
+  }
+
+  let dim = 0;
+  let pat = 'none';
+
+  for (const param of parts.slice(1)) {
+    if (param.startsWith('dim=')) {
+      const val = Number(param.slice(4));
+      if (!Number.isFinite(val) || val < 0 || val > 75) {
+        return null;
+      }
+      dim = Math.round(val);
+    } else if (param.startsWith('pat=')) {
+      const pVal = param.slice(4);
+      if (!VALID_WALLPAPER_PATTERNS.has(pVal)) {
+        return null;
+      }
+      pat = pVal;
+    } else {
+      return null;
+    }
+  }
+
+  const modifiers: string[] = [];
+  if (dim > 0) modifiers.push(`dim=${dim}`);
+  if (pat !== 'none') modifiers.push(`pat=${pat}`);
+  return modifiers.length > 0 ? `${normalizedBase};${modifiers.join(';')}` : normalizedBase;
+}
 
 usersRouter.use(requireAuth);
 
-usersRouter.get('/users/search', (req: AuthRequest, res: Response) => {
-  const q = String(req.query.q ?? '').trim().toLowerCase();
+function escapeSqlLike(input: string): string {
+  return input.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+usersRouter.get('/users/search', searchLimiter, async (req: AuthRequest, res: Response) => {
+  const viewerId = req.user!.id;
+  const rawQ = String(req.query.q ?? '').trim().toLowerCase();
+  const q = rawQ.replace(/^@+/, '').slice(0, 64);
   const db = getDb();
-  const pattern = `%${q}%`;
+  const pattern = `%${escapeSqlLike(q)}%`;
 
   const rows = db
     .prepare(
       `SELECT u.id
        FROM users u
        INNER JOIN user_profiles p ON p.user_id = u.id
-       WHERE u.id != ? AND u.deleted_at IS NULL AND u.is_suspended = 0
-         AND (? = '' OR LOWER(u.username) LIKE ? OR LOWER(p.display_name) LIKE ? OR LOWER(COALESCE(u.email, '')) LIKE ?)
-       ORDER BY p.is_online DESC, p.display_name ASC
+       WHERE u.id != ?
+         AND u.deleted_at IS NULL
+         AND u.is_suspended = 0
+         AND NOT EXISTS (
+           SELECT 1 FROM blocked_users b
+           WHERE (b.blocker_id = ? AND b.blocked_id = u.id)
+              OR (b.blocker_id = u.id AND b.blocked_id = ?)
+         )
+         AND (? = '' OR LOWER(u.username) LIKE ? ESCAPE '\\' OR LOWER(p.display_name) LIKE ? ESCAPE '\\')
+       ORDER BY p.is_online DESC, LOWER(p.display_name) ASC, LOWER(u.username) ASC
        LIMIT 30`,
     )
-    .all(req.user!.id, q, pattern, pattern, pattern) as Array<{ id: string }>;
+    .all(viewerId, viewerId, viewerId, q, pattern, pattern) as Array<{ id: string }>;
 
-  const users = rows
-    .map((r) => getSanitizedUserProfile(r.id, req.user!.id))
-    .filter((u): u is NonNullable<typeof u> => u !== null);
+  const users = await Promise.all(
+    rows.map(async (r) => {
+      const profile = getSanitizedUserProfile(r.id, viewerId);
+      if (!profile) return null;
+      if (canViewerSeePresence(r.id, viewerId)) {
+        const redisPresence = await getUserPresenceRedis(r.id);
+        if (redisPresence?.isOnline) {
+          profile.isOnline = true;
+          profile.lastSeenAt = redisPresence.lastSeenAt;
+        }
+      }
+      return profile;
+    }),
+  );
 
-  res.json({ users });
+  res.json({ users: users.filter((u): u is NonNullable<typeof u> => u !== null) });
 });
 
 usersRouter.get('/users/qr/:token', (req: AuthRequest, res: Response) => {
@@ -78,7 +180,7 @@ usersRouter.get('/users/:id', async (req: AuthRequest, res: Response) => {
 
   if (targetId === req.user!.id) {
     void setCachedUserProfile(targetId, profile);
-  } else if (profile.isOnline || profile.lastSeenAt !== null) {
+  } else if (canViewerSeePresence(targetId, req.user!.id)) {
     const redisPresence = await getUserPresenceRedis(targetId);
     if (redisPresence?.isOnline) {
       profile.isOnline = true;
@@ -180,6 +282,70 @@ usersRouter.get('/avatars/:filename', (req: AuthRequest, res: Response) => {
     res.status(404).json({ error: 'Avatar not found' });
     return;
   }
+  res.sendFile(fullPath);
+});
+
+usersRouter.post('/users/me/wallpaper', upload.single('wallpaper'), (req: AuthRequest, res: Response) => {
+  const file = req.file;
+  if (!file) {
+    res.status(400).json({ error: 'Wallpaper image file is required' });
+    return;
+  }
+  if (!file.mimetype.startsWith('image/') || !isAllowedMimeType(file.mimetype) || !validateFileMagicBytes(file.buffer, file.mimetype)) {
+    res.status(400).json({ error: 'Invalid image file signature or unsupported format' });
+    return;
+  }
+
+  const ext = file.mimetype === 'image/png' ? '.png' : file.mimetype === 'image/webp' ? '.webp' : '.jpg';
+  const uploadDir = path.resolve(process.cwd(), 'data', 'wallpapers');
+  fs.mkdirSync(uploadDir, { recursive: true });
+
+  // Clean up previous custom wallpapers belonging to this user
+  const userPrefix = `${req.user!.id}-`;
+  try {
+    for (const existing of fs.readdirSync(uploadDir)) {
+      if (existing.startsWith(userPrefix)) {
+        const oldPath = path.resolve(uploadDir, existing);
+        if (oldPath.startsWith(uploadDir + path.sep)) {
+          fs.unlinkSync(oldPath);
+        }
+      }
+    }
+  } catch {
+    // ignore cleanup failures
+  }
+
+  const fileName = `${userPrefix}${Date.now()}${ext}`;
+  const fullPath = path.resolve(uploadDir, fileName);
+  if (!fullPath.startsWith(uploadDir + path.sep)) {
+    res.status(400).json({ error: 'Invalid path' });
+    return;
+  }
+  fs.writeFileSync(fullPath, file.buffer);
+
+  const wallpaperUrl = `/api/v1/wallpapers/${fileName}`;
+  const chatWallpaper = `${wallpaperUrl};dim=25`;
+  getDb()
+    .prepare('UPDATE user_settings SET chat_wallpaper = ?, updated_at = ? WHERE user_id = ?')
+    .run(chatWallpaper, new Date().toISOString(), req.user!.id);
+
+  void invalidateUserProfileCache(req.user!.id);
+  res.json({ wallpaperUrl, chatWallpaper });
+});
+
+usersRouter.get('/wallpapers/:filename', (req: AuthRequest, res: Response) => {
+  const safeName = path.basename(String(req.params.filename));
+  if (!safeName.startsWith(`${req.user!.id}-`)) {
+    res.status(403).json({ error: 'Access denied' });
+    return;
+  }
+  const uploadDir = path.resolve(process.cwd(), 'data', 'wallpapers');
+  const fullPath = path.resolve(uploadDir, safeName);
+  if (!fullPath.startsWith(uploadDir + path.sep) || !fs.existsSync(fullPath)) {
+    res.status(404).json({ error: 'Wallpaper not found' });
+    return;
+  }
+  res.setHeader('Cache-Control', 'private, max-age=3600');
   res.sendFile(fullPath);
 });
 
@@ -367,7 +533,19 @@ usersRouter.patch('/settings', (req: AuthRequest, res: Response) => {
 
   const theme = validThemes.has(body.theme) ? body.theme : String(current.theme);
   const fontSize = validFont.has(body.fontSize) ? body.fontSize : String(current.font_size);
-  const chatWallpaper = typeof body.chatWallpaper === 'string' ? body.chatWallpaper.slice(0, 120) : String(current.chat_wallpaper);
+  let chatWallpaper = String(current.chat_wallpaper);
+  if (body.chatWallpaper !== undefined) {
+    if (typeof body.chatWallpaper !== 'string') {
+      res.status(400).json({ error: 'Invalid chat wallpaper selection' });
+      return;
+    }
+    const sanitized = sanitizeChatWallpaper(body.chatWallpaper);
+    if (!sanitized) {
+      res.status(400).json({ error: 'Invalid chat wallpaper selection' });
+      return;
+    }
+    chatWallpaper = sanitized;
+  }
   const profilePhotoVisibility = validVis.has(body.profilePhotoVisibility)
     ? body.profilePhotoVisibility
     : String(current.profile_photo_visibility);
