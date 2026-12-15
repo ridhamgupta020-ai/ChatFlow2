@@ -399,31 +399,80 @@ describe('ChatFlow Frontend Auth & Store', () => {
     }
   });
 
-  it('maps Firebase Google auth errors accurately and renders full-tab / redirect recovery controls', async () => {
+  it('initiates Supabase Google OAuth, validates redirect URLs, and handles login/register tabs & callback errors', async () => {
     const { vi } = await import('vitest');
-    const googleAuth = await import('../src/lib/googleAuth');
+    const supaAuth = await import('../src/lib/supabaseAuth');
+    const supaMod = await import('../src/lib/supabase');
 
-    const popupBlocked = googleAuth.mapFirebaseAuthError({ code: 'auth/popup-blocked' });
-    expect(popupBlocked.code).toBe('auth/popup-blocked');
-    expect(popupBlocked.canUseRedirect).toBe(true);
-    expect(popupBlocked.message).toMatch(/pop-up sign-in was blocked/i);
+    // Error mapping & redirect URL safety checks
+    expect(supaAuth.mapSupabaseOAuthError('access_denied').code).toBe('oauth/access_denied');
+    expect(supaAuth.mapSupabaseOAuthError('Invalid flow state').code).toBe('oauth/state_expired');
+    expect(supaAuth.isSafeClientRedirectUrl('/auth/supabase-callback')).toBe(true);
+    expect(supaAuth.isSafeClientRedirectUrl('//evil.com')).toBe(false);
+    expect(supaAuth.isSafeClientRedirectUrl('https://evil.com/steal')).toBe(false);
 
-    const unauthorized = googleAuth.mapFirebaseAuthError({ code: 'auth/unauthorized-domain' });
-    expect(unauthorized.code).toBe('auth/unauthorized-domain');
-    expect(unauthorized.message).toMatch(/not authorized/i);
+    // Mock Supabase OAuth initiation with signInWithOAuth({ provider: 'google' })
+    const signInWithOAuthMock = vi.fn(async () => ({
+      data: { url: 'https://byrtotcmgmadqypxfoee.supabase.co/auth/v1/authorize?provider=google' },
+      error: null,
+    }));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : input.toString();
+        if (url === '/api/v1/auth/public-config') {
+          return new Response(
+            JSON.stringify({
+              supabaseUrl: 'https://byrtotcmgmadqypxfoee.supabase.co',
+              supabaseAnonKey: 'anon-key-test',
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response('{}', { status: 200 });
+      }),
+    );
 
-    const netErr = googleAuth.mapFirebaseAuthError({ code: 'auth/network-request-failed' });
-    expect(netErr.canUseRedirect).toBe(false);
-    expect(netErr.message).toMatch(/network error/i);
+    const supabaseClient = await supaMod.initSupabaseClient();
+    if (!supabaseClient) {
+      throw new Error('Expected initialized Supabase client');
+    }
+    vi.spyOn(supabaseClient.auth, 'signInWithOAuth').mockImplementation(
+      signInWithOAuthMock as unknown as typeof supabaseClient.auth.signInWithOAuth,
+    );
 
-    // Simulate ?auth_error=... returned from an OAuth redirect callback
-    window.history.replaceState({}, '', '/?auth_error=OAuth%20state%20expired');
-    render(<AuthScreen />);
+    try {
+      const oauthUrl = await supaAuth.prepareSupabaseGoogleOAuthUrl({
+        preferredUsername: 'alice_oauth',
+      });
+      expect(oauthUrl).toContain('https://byrtotcmgmadqypxfoee.supabase.co/auth/v1/authorize');
+      expect(signInWithOAuthMock).toHaveBeenCalledWith(
+        expect.objectContaining({
+          provider: 'google',
+          options: expect.objectContaining({
+            redirectTo: `${window.location.origin}/auth/supabase-callback`,
+            skipBrowserRedirect: true,
+          }),
+        }),
+      );
+      expect(supaAuth.consumePendingOAuthUsername()).toBe('alice_oauth');
 
-    await vi.waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent('OAuth state expired');
-    });
-    expect(window.location.search).toBe('');
-    expect(screen.getByRole('button', { name: /continue without pop-ups/i })).toBeInTheDocument();
+      // Render AuthScreen with callback error and verify Sign In / Create Account tabs both offer Continue with Google
+      window.history.replaceState({}, '', '/?auth_error=OAuth%20state%20expired');
+      render(<AuthScreen />);
+
+      await vi.waitFor(() => {
+        expect(screen.getByRole('alert')).toHaveTextContent('OAuth state expired');
+      });
+      expect(window.location.search).toBe('');
+
+      fireEvent.click(screen.getByRole('tab', { name: /create account/i }));
+      expect(screen.getByLabelText(/preferred @username/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /continue with google/i })).toBeInTheDocument();
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+      supaMod.resetSupabaseClientForTests();
+    }
   });
 });

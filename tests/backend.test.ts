@@ -912,4 +912,163 @@ describe('ChatFlow Backend Integration & Security Suite', () => {
     expect(verifySignedJwtWithCert(validToken, certs, 'other-proj', now)).toBeNull();
     expect(verifySignedJwtWithCert(`${validToken}tamper`, certs, 'my-proj', now)).toBeNull();
   });
+
+  it('completes full Supabase Google OAuth workflow: auto profile creation, duplicate prevention, username update, search, chat, WS messaging, logout, and security checks', async () => {
+    const { setSupabaseVerifierForTests } = await import('../server/db/supabaseClient');
+    const existingPeer = await registerUser('peer_existing', 'peer_existing@example.com');
+
+    const supaTokens: Record<
+      string,
+      {
+        id: string;
+        email: string;
+        email_confirmed_at: string;
+        user_metadata: Record<string, unknown>;
+      }
+    > = {
+      'supa-tok-google-1': {
+        id: 'supa-uid-google-1',
+        email: 'New.Google.User@gmail.com',
+        email_confirmed_at: new Date().toISOString(),
+        user_metadata: {
+          full_name: 'Google Tester',
+          avatar_url: 'https://lh3.googleusercontent.com/a/avatar-test',
+          email_verified: true,
+        },
+      },
+    };
+
+    setSupabaseVerifierForTests(async (tok) => supaTokens[tok] ?? null);
+
+    try {
+      // 1. Reject invalid/missing Supabase tokens & untrusted redirect destinations
+      const missingTok = await api('/api/v1/auth/supabase-exchange', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      expect(missingTok.status).toBe(400);
+
+      const badRedirect = await api('/api/v1/auth/supabase-exchange', {
+        method: 'POST',
+        body: JSON.stringify({
+          supabaseAccessToken: 'supa-tok-google-1',
+          redirectTo: 'https://evil.example/steal',
+        }),
+      });
+      expect(badRedirect.status).toBe(400);
+
+      const invalidTok = await api('/api/v1/auth/supabase-exchange', {
+        method: 'POST',
+        body: JSON.stringify({ supabaseAccessToken: 'forged-token' }),
+      });
+      expect(invalidTok.status).toBe(401);
+
+      // 2. Concurrent first-time Google OAuth exchanges create exactly ONE profile (duplicate prevention)
+      const [ex1, ex2] = await Promise.all([
+        api<{
+          accessToken: string;
+          isNewUser: boolean;
+          user: { id: string; username: string; displayName: string; email: string; avatarUrl: string | null };
+        }>('/api/v1/auth/supabase-exchange', {
+          method: 'POST',
+          body: JSON.stringify({
+            supabaseAccessToken: 'supa-tok-google-1',
+            redirectTo: '/auth/supabase-callback',
+          }),
+        }),
+        api<{
+          accessToken: string;
+          user: { id: string; username: string; displayName: string; email: string; avatarUrl: string | null };
+        }>('/api/v1/auth/supabase-exchange', {
+          method: 'POST',
+          body: JSON.stringify({
+            supabaseAccessToken: 'supa-tok-google-1',
+            redirectTo: '/auth/supabase-callback',
+          }),
+        }),
+      ]);
+
+      expect(ex1.status).toBe(200);
+      expect(ex2.status).toBe(200);
+      expect(ex1.data.user.id).toBe(ex2.data.user.id);
+      expect(ex1.data.user.email).toBe('new.google.user@gmail.com');
+      expect(ex1.data.user.displayName).toBe('Google Tester');
+      expect(ex1.data.user.avatarUrl).toBe('https://lh3.googleusercontent.com/a/avatar-test');
+      expect(ex1.data.user.username).toMatch(/^new_google_user_\d+$/);
+
+      const googleToken = ex1.data.accessToken;
+      const googleUserId = ex1.data.user.id;
+
+      // 3. Session persistence (/api/v1/auth/me) and username customization
+      const meRes = await api<{ user: { id: string } }>('/api/v1/auth/me', { token: googleToken });
+      expect(meRes.status).toBe(200);
+      expect(meRes.data.user.id).toBe(googleUserId);
+
+      const customRes = await api<{ user: { username: string } }>('/api/v1/users/me/profile', {
+        method: 'PATCH',
+        token: googleToken,
+        body: JSON.stringify({ username: 'google_custom_handle' }),
+      });
+      expect(customRes.status).toBe(200);
+      expect(customRes.data.user.username).toBe('google_custom_handle');
+
+      // 4. Existing peer discovers the newly registered Google user via partial case-insensitive search
+      const searchRes = await api<{ users: Array<{ id: string; username: string }> }>(
+        '/api/v1/users/search?q=GOOGLE_CUSTOM',
+        { token: existingPeer.token },
+      );
+      expect(searchRes.status).toBe(200);
+      expect(searchRes.data.users.some((u) => u.id === googleUserId)).toBe(true);
+
+      // 5. Private conversation creation & deduplication
+      const conv1 = await api<{ conversation: { id: string } }>('/api/v1/conversations/direct', {
+        method: 'POST',
+        token: googleToken,
+        body: JSON.stringify({ targetUserId: existingPeer.userId }),
+      });
+      const conv2 = await api<{ conversation: { id: string } }>('/api/v1/conversations/direct', {
+        method: 'POST',
+        token: existingPeer.token,
+        body: JSON.stringify({ targetUserId: googleUserId }),
+      });
+      expect([200, 201]).toContain(conv1.status);
+      expect(conv1.data.conversation.id).toBe(conv2.data.conversation.id);
+      const convId = conv1.data.conversation.id;
+
+      // 6. Real-time messaging between Google user and existing user
+      const wsPeer = new WebSocket(`${wsBaseUrl}/ws?token=${encodeURIComponent(existingPeer.token)}`);
+      await new Promise<void>((r) => wsPeer.once('open', () => r()));
+
+      const incomingMsg = new Promise<{ payload: { content: string } }>((resolve) => {
+        wsPeer.on('message', (raw) => {
+          const parsed = JSON.parse(raw.toString()) as { type: string; payload: { content: string } };
+          if (parsed.type === 'message.created') {
+            resolve(parsed);
+          }
+        });
+      });
+
+      const sendRes = await api('/api/v1/messages', {
+        method: 'POST',
+        token: googleToken,
+        body: JSON.stringify({
+          conversationId: convId,
+          clientMessageId: crypto.randomUUID(),
+          content: 'Live message from Supabase Google user!',
+        }),
+      });
+      expect(sendRes.status).toBe(201);
+      expect((await incomingMsg).payload.content).toBe('Live message from Supabase Google user!');
+      wsPeer.close();
+
+      // 7. Logout revokes session & prevents further authenticated requests
+      const logoutRes = await api('/api/v1/auth/logout', { method: 'POST', token: googleToken });
+      expect(logoutRes.status).toBe(200);
+
+      const postLogoutMe = await api('/api/v1/auth/me', { token: googleToken });
+      expect(postLogoutMe.status).toBe(401);
+    } finally {
+      setSupabaseVerifierForTests(null);
+    }
+  });
 });

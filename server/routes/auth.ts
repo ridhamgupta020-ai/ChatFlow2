@@ -8,6 +8,7 @@ import {
   hashSecret,
   hashToken,
   isSafePublicHttpUrl,
+  isSafeRedirectDestination,
   verifySecret,
 } from '../lib/crypto.ts';
 import { getFirebaseOAuthClientId, verifyFirebaseIdToken } from '../lib/firebaseToken.ts';
@@ -113,6 +114,14 @@ function ensureUserProfileSynced(
      ON CONFLICT (user_id) DO NOTHING`,
   ).run(userId, nowIso);
 
+  if (options?.displayName?.trim()) {
+    db.prepare(
+      `UPDATE user_profiles
+       SET display_name = CASE WHEN display_name = '' OR display_name = ? THEN ? ELSE display_name END,
+           updated_at = ?
+       WHERE user_id = ?`,
+    ).run(userRow.username, options.displayName.trim(), nowIso, userId);
+  }
   if (options?.avatarUrl) {
     db.prepare(
       `UPDATE user_profiles SET avatar_url = COALESCE(avatar_url, ?), updated_at = ? WHERE user_id = ?`,
@@ -122,6 +131,23 @@ function ensureUserProfileSynced(
     db.prepare(
       `UPDATE user_profiles SET is_online = 1, last_seen_at = ?, updated_at = ? WHERE user_id = ?`,
     ).run(nowIso, nowIso, userId);
+  }
+
+  // Ensure personal Saved Notes conversation exists idempotently
+  const hasSelfConv = db
+    .prepare(`SELECT 1 FROM conversations WHERE created_by = ? AND type = 'self' LIMIT 1`)
+    .get(userId);
+  if (!hasSelfConv) {
+    const selfConvId = crypto.randomUUID();
+    db.prepare(
+      `INSERT INTO conversations (id, type, title, description, created_by, created_at, updated_at)
+       VALUES (?, 'self', 'Saved Notes', 'Personal notes, links, and reminders', ?, ?, ?)`,
+    ).run(selfConvId, userId, nowIso, nowIso);
+    db.prepare(
+      `INSERT INTO conversation_members (id, conversation_id, user_id, role, folder, joined_at)
+       VALUES (?, ?, ?, 'owner', 'personal', ?)
+       ON CONFLICT (conversation_id, user_id) DO NOTHING`,
+    ).run(crypto.randomUUID(), selfConvId, userId, nowIso);
   }
 }
 
@@ -650,15 +676,35 @@ authRouter.get('/public-config', (_req: Request, res: Response) => {
   res.json({
     supabaseUrl,
     supabaseAnonKey,
+    appUrl: process.env.APP_URL || null,
+    googleRedirectPath: '/auth/supabase-callback',
     googleOnly: true,
   });
 });
 
 authRouter.post('/supabase-exchange', authLimiter, async (req: Request, res: Response) => {
-  const { supabaseAccessToken, username, deviceName } = req.body ?? {};
+  const { supabaseAccessToken, username, deviceName, redirectTo } = req.body ?? {};
   if (!supabaseAccessToken || typeof supabaseAccessToken !== 'string') {
     res.status(400).json({ error: 'Supabase access token is required' });
     return;
+  }
+
+  if (typeof redirectTo === 'string' && redirectTo.trim()) {
+    const allowedOrigins: string[] = [];
+    if (process.env.APP_URL) {
+      try {
+        allowedOrigins.push(new URL(process.env.APP_URL).origin);
+      } catch {
+        // ignore invalid APP_URL
+      }
+    }
+    if (req.headers.host) {
+      allowedOrigins.push(`https://${req.headers.host}`, `http://${req.headers.host}`);
+    }
+    if (!isSafeRedirectDestination(redirectTo, allowedOrigins)) {
+      res.status(400).json({ error: 'Invalid redirect destination' });
+      return;
+    }
   }
 
   const supaUser = await verifySupabaseAccessToken(supabaseAccessToken);
@@ -668,70 +714,117 @@ authRouter.post('/supabase-exchange', authLimiter, async (req: Request, res: Res
   }
 
   const db = getDb();
-  const existing = db
-    .prepare('SELECT id, is_suspended, deleted_at FROM users WHERE external_auth_id = ? OR (email IS NOT NULL AND email = ?)')
-    .get(supaUser.id, supaUser.email?.toLowerCase() ?? '') as
-    | { id: string; is_suspended: number; deleted_at: string | null }
-    | undefined;
-
+  const normalizedEmail = supaUser.email ? supaUser.email.toLowerCase().trim() : null;
+  const emailVerified = Boolean(
+    supaUser.email_confirmed_at ||
+      supaUser.user_metadata?.email_verified === true ||
+      supaUser.user_metadata?.email_verified === 'true',
+  );
   const rawAvatar =
     (supaUser.user_metadata?.avatar_url as string | undefined) ||
     (supaUser.user_metadata?.picture as string | undefined) ||
     '';
   const safeAvatar = isSafePublicHttpUrl(rawAvatar)?.toString() ?? null;
+  const displayHint =
+    (supaUser.user_metadata?.full_name as string | undefined) ||
+    (supaUser.user_metadata?.name as string | undefined) ||
+    undefined;
 
-  let userId: string;
+  const findExisting = () => {
+    const byExternal = db
+      .prepare('SELECT id, is_suspended, deleted_at FROM users WHERE external_auth_id = ?')
+      .get(supaUser.id) as { id: string; is_suspended: number; deleted_at: string | null } | undefined;
+    if (byExternal) return byExternal;
+    if (normalizedEmail && emailVerified) {
+      return db
+        .prepare('SELECT id, is_suspended, deleted_at FROM users WHERE LOWER(email) = ?')
+        .get(normalizedEmail) as { id: string; is_suspended: number; deleted_at: string | null } | undefined;
+    }
+    return undefined;
+  };
+
+  let userId: string | null = null;
+  let isNewUser = false;
+
+  const existing = findExisting();
   if (existing) {
     if (existing.is_suspended || existing.deleted_at) {
       res.status(403).json({ error: 'Account unavailable' });
       return;
     }
     userId = existing.id;
-    const displayHint =
-      (supaUser.user_metadata?.full_name as string | undefined) ||
-      (supaUser.user_metadata?.name as string | undefined);
+    db.prepare(
+      `UPDATE users
+       SET external_auth_id = ?, auth_provider = 'google', email = COALESCE(email, ?), updated_at = ?
+       WHERE id = ?`,
+    ).run(supaUser.id, normalizedEmail, new Date().toISOString(), userId);
     ensureUserProfileSynced(userId, {
       displayName: displayHint,
       avatarUrl: safeAvatar,
       markOnline: true,
     });
   } else {
-    const baseName = supaUser.email?.split('@')[0] ?? 'user';
+    const baseName = normalizedEmail?.split('@')[0] ?? 'user';
+    const requestedClean = typeof username === 'string' ? username.trim().toLowerCase() : '';
     const chosenUsername =
-      typeof username === 'string' &&
-      /^[a-zA-Z0-9_]{3,24}$/.test(username) &&
-      !db.prepare('SELECT 1 FROM users WHERE username = ?').get(username.toLowerCase())
-        ? username.toLowerCase()
+      /^[a-z0-9_]{3,24}$/.test(requestedClean) &&
+      !db.prepare('SELECT 1 FROM users WHERE LOWER(username) = ?').get(requestedClean)
+        ? requestedClean
         : ensureUniqueUsername(baseName);
-    const displayName =
-      (supaUser.user_metadata?.full_name as string | undefined) ||
-      (supaUser.user_metadata?.name as string | undefined) ||
-      chosenUsername;
+    const displayName = displayHint?.trim() || chosenUsername;
 
-    userId = provisionNewUser({
-      authProvider: 'google',
-      externalAuthId: supaUser.id,
-      email: supaUser.email ?? null,
-      phone: supaUser.phone ?? null,
-      username: chosenUsername,
-      displayName,
-      avatarUrl: safeAvatar,
-    });
+    try {
+      userId = provisionNewUser({
+        authProvider: 'google',
+        externalAuthId: supaUser.id,
+        email: normalizedEmail,
+        phone: supaUser.phone ?? null,
+        username: chosenUsername,
+        displayName,
+        avatarUrl: safeAvatar,
+      });
+      isNewUser = true;
+    } catch (err) {
+      // Handle concurrent first-time login race condition idempotently without duplicate profiles
+      const raced = findExisting();
+      if (!raced) {
+        throw err;
+      }
+      if (raced.is_suspended || raced.deleted_at) {
+        res.status(403).json({ error: 'Account unavailable' });
+        return;
+      }
+      userId = raced.id;
+      ensureUserProfileSynced(userId, {
+        displayName: displayHint,
+        avatarUrl: safeAvatar,
+        markOnline: true,
+      });
+    }
   }
 
   const session = createUserSession({
     userId,
-    deviceName: typeof deviceName === 'string' ? deviceName : 'Web Browser',
+    deviceName: typeof deviceName === 'string' && deviceName.trim() ? deviceName.trim() : 'Web Browser',
     userAgent: req.headers['user-agent'],
     ipAddress: req.ip,
   });
 
   setSessionCookie(res, session.token, Math.floor(SESSION_TTL_MS / 1000));
+  writeAuditLog({
+    actorId: userId,
+    action: isNewUser ? 'auth.supabase_google_register' : 'auth.supabase_google_login',
+    targetType: 'session',
+    targetId: session.sessionId,
+    ipAddress: req.ip,
+  });
+
   res.json({
     accessToken: session.token,
     sessionId: session.sessionId,
     deviceId: session.deviceId,
     expiresAt: session.expiresAt,
+    isNewUser,
     user: getFullUserState(userId),
   });
 });

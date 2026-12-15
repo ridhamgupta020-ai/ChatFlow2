@@ -180,3 +180,24 @@ export function isSafePublicHttpUrl(rawUrl: string): URL | null {
   }
   return parsed;
 }
+
+export function isSafeRedirectDestination(rawTarget: string, allowedOrigins: string[]): boolean {
+  const trimmed = rawTarget.trim();
+  if (!trimmed || trimmed.length > 512) return false;
+  if (trimmed.includes('\\')) return false;
+
+  // Allow safe relative paths (e.g. '/auth/supabase-callback', '/')
+  if (trimmed.startsWith('/')) {
+    return !trimmed.startsWith('//');
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    return allowedOrigins.includes(parsed.origin);
+  } catch {
+    return false;
+  }
+}

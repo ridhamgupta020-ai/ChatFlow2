@@ -2,25 +2,49 @@
 
 ## 1. System Architecture
 - **Frontend**: React 19, TypeScript, Vite, Tailwind CSS, Zustand, TanStack Query, TanStack Virtual (`@tanstack/react-virtual`), React Router, Lucide Icons, and PWA Offline Cache (`public/sw.js`, `src/lib/offlineStore.ts`).
-- **Backend & Real-Time Engine**: Express REST API (`/api/v1/*`) + authenticated WebSocket hub (`/ws`) with heartbeat presence cleanup, WebRTC signaling (`call.*`), cursor-based pagination, idempotent `client_message_id` deduplication, and background workers for scheduled messages, disappearing messages, and 24-hour status expiration.
+- **Authentication**: Supabase Auth (Google OAuth PKCE via `supabase.auth.signInWithOAuth`) paired with server-side token verification (`POST /api/v1/auth/supabase-exchange`), HttpOnly `SameSite=None; Secure; Partitioned` session cookies, and Upstash Redis session caching + rate limiting.
+- **Backend & Real-Time Engine**: Express REST API (`/api/v1/*`) + authenticated WebSocket hub (`/ws`) with heartbeat presence cleanup, WebRTC signaling (`call.*`), cursor-based pagination, idempotent `client_message_id` deduplication, and background workers.
 - **Database & Storage**:
-  - **Local Preview Engine**: Native `node:sqlite` (`server/db/database.ts`) implementing the full 32-table normalized relational schema immediately on boot.
-  - **Supabase PostgreSQL + Storage**: Full schema migration (`supabase/migrations/001_initial_schema.sql`) and Row-Level Security + private buckets (`supabase/rls_and_storage.sql`). Configure `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`, `VITE_SUPABASE_URL`, and `VITE_SUPABASE_ANON_KEY` in environment secrets to bind Supabase Auth (Google Sign-In) and private bucket storage.
+  - **Local / Self-Hosted SQLite**: Native `node:sqlite` (`server/db/database.ts`) implementing the full 32-table normalized relational schema immediately on boot.
+  - **Supabase PostgreSQL + Storage**: Schema & RLS migrations (`supabase/migrations/001_initial_schema.sql`, `supabase/migrations/002_google_oauth_profiles_rls.sql`, `supabase/rls_and_storage.sql`).
 
-## 2. WebRTC & TURN Configuration
-- STUN defaults to `stun:stun.l.google.com:19302`.
-- Production NAT traversal requires a TURN server (`coturn` service included in `docker-compose.yml`). Set `TURN_URL`, `TURN_USERNAME`, and `TURN_CREDENTIAL`.
+## 2. Google Cloud & Supabase Dashboard Configuration
+### Google Cloud Console (APIs & Services → Credentials → OAuth 2.0 Client ID)
+- **Authorized JavaScript origins**:
+  - `https://chatflow02.vercel.app`
+  - `https://byrtotcmgmadqypxfoee.supabase.co`
+  - `http://localhost:3000` (local dev)
+- **Authorized redirect URIs**:
+  - `https://byrtotcmgmadqypxfoee.supabase.co/auth/v1/callback`
 
-## 3. Deployment Steps
-### Supabase
-1. Run `supabase/migrations/001_initial_schema.sql` in the Supabase SQL Editor.
-2. Run `supabase/rls_and_storage.sql` to enable RLS policies and private storage buckets (`chatflow-media`, `chatflow-avatars`, `chatflow-statuses`).
-3. Enable Google OAuth under Authentication -> Providers -> Google if Google Sign-In is desired.
+### Supabase Dashboard
+1. **Authentication → Providers → Google**:
+   - Enable Google provider and set your Google **Client ID** and **Client Secret** (never stored in the repo).
+2. **Authentication → URL Configuration**:
+   - **Site URL**: `https://chatflow02.vercel.app`
+   - **Redirect URLs**:
+     - `https://chatflow02.vercel.app/auth/supabase-callback`
+     - `https://chatflow02.vercel.app/**`
+     - `http://localhost:3000/auth/supabase-callback`
+     - `http://localhost:5173/auth/supabase-callback`
+3. **Database Migrations & RLS**:
+   - Run `supabase/migrations/001_initial_schema.sql`
+   - Run `supabase/rls_and_storage.sql`
+   - Run `supabase/migrations/002_google_oauth_profiles_rls.sql` (adds idempotent `auth.users` -> `public.users` / `public.user_profiles` / `public.user_settings` sync trigger and tightened RLS policies).
 
-### Docker / Render / Vercel
-- **Docker**: `docker compose up --build -d`
-- **Render**: Connect repo with `render.yaml` and set secret env vars.
-- **Vercel**: Deploy frontend SPA with `vercel.json` pointing `/api/*` rewrites to your backend service origin.
+## 3. Vercel Production & Local Environment Variables
+- Frontend (Vercel / Vite):
+  - `VITE_SUPABASE_URL=https://byrtotcmgmadqypxfoee.supabase.co`
+  - `VITE_SUPABASE_ANON_KEY=<your-anon-key>`
+- Backend (Express API server / Secrets — **never expose to browser**):
+  - `APP_URL=https://chatflow02.vercel.app`
+  - `SUPABASE_URL=https://byrtotcmgmadqypxfoee.supabase.co`
+  - `SUPABASE_ANON_KEY=<your-anon-key>`
+  - `SUPABASE_SERVICE_ROLE_KEY=<your-service-role-key>`
+  - `SUPABASE_JWT_SECRET=<your-jwt-secret>`
+  - `UPSTASH_REDIS_REST_URL=<your-upstash-url>`
+  - `UPSTASH_REDIS_REST_TOKEN=<your-upstash-token>`
+  - `CORS_ORIGINS=https://chatflow02.vercel.app,http://localhost:3000`
 
 ## 4. Backup, Recovery & Rollback
 - **Database Backup**: Schedule daily `pg_dump` (Supabase automated daily backups) or atomic SQLite snapshot backups (`sqlite3 chatflow.db ".backup backup.db"`).

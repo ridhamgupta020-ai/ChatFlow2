@@ -1,25 +1,31 @@
 import React, { useEffect, useState } from 'react';
-import { ExternalLink, MessageSquare, QrCode, RefreshCw, ShieldCheck } from 'lucide-react';
+import { ExternalLink, Loader2, MessageSquare, QrCode, ShieldCheck, Sparkles, UserPlus } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
 import { ApiError, apiFetch, setInMemoryToken } from '../lib/api';
 import {
-  consumeGoogleRedirectResult,
-  GoogleAuthError,
+  AUTH_BROADCAST_CHANNEL,
+  initiateSupabaseGoogleOAuth,
   isEmbeddedIframe,
-  mapFirebaseAuthError,
-  signInWithGooglePopup,
-  signInWithGoogleRedirect,
-} from '../lib/googleAuth';
+  prepareSupabaseGoogleOAuthUrl,
+  setPendingOAuthUsername,
+  SupabaseAuthError,
+} from '../lib/supabaseAuth';
+import { initSupabaseClient } from '../lib/supabase';
 import { wsClient } from '../lib/wsClient';
 import { useChatStore } from '../store/useChatStore';
 import type { AuthUser } from '../types/chatflow';
 
+type AuthMode = 'login' | 'register';
+
 export const AuthScreen: React.FC = () => {
   const setUser = useChatStore((s) => s.setUser);
+  const [mode, setMode] = useState<AuthMode>('login');
+  const [preferredUsername, setPreferredUsername] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [showRedirectRecovery, setShowRedirectRecovery] = useState(false);
   const [showQrLink, setShowQrLink] = useState(false);
+  const [iframeOAuthUrl, setIframeOAuthUrl] = useState<string | null>(null);
+  const [awaitingTabAuth, setAwaitingTabAuth] = useState(false);
 
   const [qrSession, setQrSession] = useState<{
     linkId: string;
@@ -28,7 +34,7 @@ export const AuthScreen: React.FC = () => {
   } | null>(null);
 
   const inIframe = isEmbeddedIframe();
-  const fullTabSignInUrl =
+  const fullTabFallbackUrl =
     typeof window !== 'undefined' ? `${window.location.origin}/?google_redirect=1` : '/?google_redirect=1';
 
   const completeAuth = (token: string, user: AuthUser) => {
@@ -37,125 +43,132 @@ export const AuthScreen: React.FC = () => {
     wsClient.connect();
   };
 
-  const exchangeGoogleCredentials = async (googleAccessToken: string, idToken: string) => {
-    const res = await apiFetch<{ accessToken: string; user: AuthUser }>('/api/v1/auth/google-exchange', {
-      method: 'POST',
-      body: JSON.stringify({
-        googleAccessToken,
-        idToken,
-        deviceName: navigator.platform || 'Web Browser',
-      }),
-    });
-    completeAuth(res.accessToken, res.user);
-  };
-
-  // Handle redirect return results, OAuth callback errors, or ?google_redirect=1 auto-redirect in full tab
+  // Handle ?auth_error=..., ?google_redirect=1 auto-start, and iframe OAuth URL preloading
   useEffect(() => {
     let cancelled = false;
 
-    const checkRedirectAndParams = async () => {
+    const init = async () => {
       const params = new URLSearchParams(window.location.search);
       const authErrorParam = params.get('auth_error');
-      if (authErrorParam) {
-        setError(authErrorParam);
-        setShowRedirectRecovery(true);
-        window.history.replaceState({}, '', '/');
-      }
-
       const wantsAutoRedirect = params.get('google_redirect') === '1';
-      if (wantsAutoRedirect) {
+
+      if (authErrorParam || wantsAutoRedirect) {
         window.history.replaceState({}, '', '/');
       }
 
-      try {
-        const redirectCreds = await consumeGoogleRedirectResult();
-        if (redirectCreds && !cancelled) {
-          setLoading(true);
-          await exchangeGoogleCredentials(redirectCreds.googleAccessToken, redirectCreds.idToken);
-          return;
-        }
-      } catch (err) {
-        if (!cancelled) {
-          const mapped = err instanceof ApiError ? err : mapFirebaseAuthError(err);
-          setError(mapped.message);
-          setShowRedirectRecovery(true);
-        }
-      } finally {
-        if (!cancelled) setLoading(false);
+      if (authErrorParam && !cancelled) {
+        setError(authErrorParam);
       }
 
       if (wantsAutoRedirect && !isEmbeddedIframe() && !cancelled) {
         setLoading(true);
         try {
-          await signInWithGoogleRedirect();
+          await initiateSupabaseGoogleOAuth();
+          return;
         } catch (err) {
           if (!cancelled) {
-            const mapped = mapFirebaseAuthError(err);
-            setError(mapped.message);
-            setShowRedirectRecovery(true);
+            setError(err instanceof Error ? err.message : 'Unable to start Google Sign-In');
+            setLoading(false);
+          }
+        }
+      }
+
+      if (isEmbeddedIframe() && !cancelled) {
+        try {
+          const url = await prepareSupabaseGoogleOAuthUrl();
+          if (!cancelled) {
+            setIframeOAuthUrl(url);
+          }
+        } catch {
+          // Will fall back to fullTabFallbackUrl or button click handler
+        }
+      }
+    };
+
+    void init();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Listen for completed Supabase Google OAuth from a newly opened tab
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    let cancelled = false;
+
+    const channel = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
+    channel.onmessage = async (event: MessageEvent<{ type?: string; error?: string }>) => {
+      if (cancelled) return;
+      if (event.data?.type === 'CHATFLOW_SUPABASE_OAUTH_ERROR' && event.data.error) {
+        setError(event.data.error);
+        setAwaitingTabAuth(false);
+        setLoading(false);
+        return;
+      }
+      if (event.data?.type === 'CHATFLOW_SUPABASE_OAUTH_COMPLETE') {
+        setLoading(true);
+        try {
+          const supa = await initSupabaseClient();
+          const { data } = (await supa?.auth.getSession()) ?? { data: { session: null } };
+          if (data.session?.access_token) {
+            const ex = await apiFetch<{ accessToken: string; user: AuthUser }>(
+              '/api/v1/auth/supabase-exchange',
+              {
+                method: 'POST',
+                body: JSON.stringify({
+                  supabaseAccessToken: data.session.access_token,
+                  deviceName: navigator.platform || 'Web Browser',
+                }),
+              },
+            );
+            if (!cancelled) {
+              completeAuth(ex.accessToken, ex.user);
+            }
+          }
+        } catch (err) {
+          if (!cancelled) {
+            setError(err instanceof Error ? err.message : 'Failed to complete Google sign-in');
+          }
+        } finally {
+          if (!cancelled) {
+            setAwaitingTabAuth(false);
             setLoading(false);
           }
         }
       }
     };
 
-    void checkRedirectAndParams();
     return () => {
       cancelled = true;
+      channel.close();
     };
   }, []);
 
-  const handleGoogleSignIn = async () => {
-    setError(null);
-    setShowRedirectRecovery(false);
-    setLoading(true);
-    try {
-      const { googleAccessToken, idToken } = await signInWithGooglePopup();
-      await exchangeGoogleCredentials(googleAccessToken, idToken);
-    } catch (err) {
-      if (err instanceof ApiError) {
-        setError(err.message);
-        setShowRedirectRecovery(false);
-        return;
-      }
-
-      const authErr = err instanceof GoogleAuthError ? err : mapFirebaseAuthError(err);
-      const autoFallbackCodes = new Set([
-        'auth/popup-blocked',
-        'auth/web-storage-unsupported',
-        'auth/operation-not-supported-in-this-environment',
-        'auth/unauthorized-domain',
-      ]);
-
-      // In a top-level browser/incognito tab, seamlessly fall back to a popup-free OAuth redirect
-      if (!isEmbeddedIframe() && autoFallbackCodes.has(authErr.code)) {
-        try {
-          await signInWithGoogleRedirect();
-          return;
-        } catch (redirectErr) {
-          const mappedRedirect = mapFirebaseAuthError(redirectErr);
-          setError(mappedRedirect.message);
-          setShowRedirectRecovery(true);
-          return;
-        }
-      }
-
-      setError(authErr.message);
-      setShowRedirectRecovery(authErr.canUseRedirect || authErr.isPopupIssue);
-    } finally {
-      setLoading(false);
-    }
+  const handleUsernameChange = (value: string) => {
+    const cleaned = value.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 24);
+    setPreferredUsername(cleaned);
+    setPendingOAuthUsername(cleaned);
   };
 
-  const handleRedirectFallback = async () => {
+  const handleGoogleSignIn = async () => {
     setError(null);
+    if (mode === 'register' && preferredUsername && !/^[a-z0-9_]{3,24}$/.test(preferredUsername)) {
+      setError('Username must be 3–24 characters using letters, numbers, or underscores.');
+      return;
+    }
+
     setLoading(true);
     try {
-      await signInWithGoogleRedirect();
+      await initiateSupabaseGoogleOAuth({
+        preferredUsername: mode === 'register' ? preferredUsername : undefined,
+      });
     } catch (err) {
-      const mapped = mapFirebaseAuthError(err);
-      setError(mapped.message);
       setLoading(false);
+      if (err instanceof ApiError || err instanceof SupabaseAuthError) {
+        setError(err.message);
+      } else {
+        setError(err instanceof Error ? err.message : 'Unable to start Google Sign-In');
+      }
     }
   };
 
@@ -202,6 +215,40 @@ export const AuthScreen: React.FC = () => {
     };
   }, [showQrLink]);
 
+  const googleButtonContent = (
+    <>
+      {loading ? (
+        <Loader2 className="h-5 w-5 animate-spin text-[#FF6B35]" />
+      ) : (
+        <svg aria-hidden="true" className="h-5 w-5 shrink-0" viewBox="0 0 48 48">
+          <path
+            fill="#EA4335"
+            d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
+          />
+          <path
+            fill="#4285F4"
+            d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
+          />
+          <path
+            fill="#FBBC05"
+            d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
+          />
+          <path
+            fill="#34A853"
+            d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
+          />
+        </svg>
+      )}
+      <span>
+        {loading
+          ? 'Redirecting to Google...'
+          : awaitingTabAuth
+            ? 'Continue with Google (Waiting for tab...)'
+            : 'Continue with Google'}
+      </span>
+    </>
+  );
+
   return (
     <div className="min-h-screen w-full bg-white dark:bg-[#101010] text-neutral-900 dark:text-neutral-100 flex flex-col lg:flex-row">
       {/* Left Brand Column */}
@@ -226,9 +273,10 @@ export const AuthScreen: React.FC = () => {
             <div className="flex items-start gap-3">
               <ShieldCheck className="h-5 w-5 text-[#FF6B35] shrink-0 mt-0.5" />
               <div>
-                <dt className="font-semibold text-neutral-900 dark:text-neutral-100">Google Account Sign-In</dt>
+                <dt className="font-semibold text-neutral-900 dark:text-neutral-100">Supabase Google OAuth</dt>
                 <dd className="text-neutral-600 dark:text-neutral-400">
-                  Sign in exclusively with your verified Google account—no passwords or manual account setup required.
+                  Sign in or create your ChatFlow profile securely with Google—automatic profile creation and persistent
+                  sessions included.
                 </dd>
               </div>
             </div>
@@ -246,95 +294,153 @@ export const AuthScreen: React.FC = () => {
         </div>
 
         <p className="mt-10 text-xs text-neutral-500 dark:text-neutral-500">
-          ChatFlow Messaging Platform · Powered by Supabase &amp; WebRTC
+          ChatFlow Messaging Platform · Powered by Supabase Auth &amp; WebRTC
         </p>
       </div>
 
-      {/* Right Auth Form Column — Google Sign-In Only */}
+      {/* Right Auth Column — Login & Registration powered by Supabase Google OAuth */}
       <div className="flex-1 flex items-center justify-center p-6 sm:p-12">
         <div className="w-full max-w-md space-y-6">
+          {/* Login / Register Mode Switcher */}
+          {!showQrLink && (
+            <div
+              role="tablist"
+              aria-label="Authentication mode"
+              className="grid grid-cols-2 rounded-xl bg-neutral-100 dark:bg-[#181818] p-1 border border-neutral-200 dark:border-neutral-800"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'login'}
+                onClick={() => {
+                  setMode('login');
+                  setError(null);
+                }}
+                className={`rounded-lg py-2 text-xs font-semibold transition-colors ${
+                  mode === 'login'
+                    ? 'bg-[#FF6B35] text-white shadow-xs'
+                    : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100'
+                }`}
+              >
+                Sign In
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'register'}
+                onClick={() => {
+                  setMode('register');
+                  setError(null);
+                }}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg py-2 text-xs font-semibold transition-colors ${
+                  mode === 'register'
+                    ? 'bg-[#FF6B35] text-white shadow-xs'
+                    : 'text-neutral-600 dark:text-neutral-400 hover:text-neutral-900 dark:hover:text-neutral-100'
+                }`}
+              >
+                <UserPlus className="h-3.5 w-3.5" />
+                <span>Create Account</span>
+              </button>
+            </div>
+          )}
+
           <div>
             <h2 className="font-display text-2xl font-bold tracking-tight text-neutral-900 dark:text-neutral-100">
-              Sign in to ChatFlow
+              {showQrLink
+                ? 'Link Signed-In Device'
+                : mode === 'register'
+                  ? 'Create your ChatFlow account'
+                  : 'Sign in to ChatFlow'}
             </h2>
             <p className="mt-1.5 text-sm text-neutral-600 dark:text-neutral-400">
-              Continue with your Google account to start messaging.
+              {showQrLink
+                ? 'Approve this browser from your already-signed-in device.'
+                : mode === 'register'
+                  ? 'Your profile, @username, and avatar are created automatically with Google.'
+                  : 'Continue with your Google account to start messaging.'}
             </p>
           </div>
 
           {error && (
             <div
               role="alert"
-              className="rounded-xl border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-4 py-3 text-xs text-red-700 dark:text-red-300 space-y-2.5"
+              className="rounded-xl border border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 px-4 py-3 text-xs text-red-700 dark:text-red-300 space-y-2"
             >
               <p>{error}</p>
-              {showRedirectRecovery && (
-                <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                  {inIframe ? (
-                    <a
-                      href={fullTabSignInUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#FF6B35] hover:bg-[#e55a27] px-3 py-1.5 text-xs font-semibold text-white transition-colors"
-                    >
-                      <ExternalLink className="h-3.5 w-3.5" />
-                      <span>Open in full tab to sign in (no pop-ups)</span>
-                    </a>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={loading}
-                      onClick={() => void handleRedirectFallback()}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#FF6B35] hover:bg-[#e55a27] disabled:opacity-60 px-3 py-1.5 text-xs font-semibold text-white transition-colors"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      <span>Continue without pop-ups (Redirect)</span>
-                    </button>
-                  )}
-                </div>
-              )}
+            </div>
+          )}
+
+          {awaitingTabAuth && !error && (
+            <div className="rounded-xl border border-[#FF6B35]/30 bg-[#FF6B35]/10 px-4 py-3 text-xs text-neutral-800 dark:text-neutral-200">
+              Complete Google Sign-In in the opened browser tab—this view will sign you in automatically once finished.
             </div>
           )}
 
           {!showQrLink ? (
             <div className="space-y-4">
-              <button
-                type="button"
-                disabled={loading}
-                onClick={() => void handleGoogleSignIn()}
-                className="w-full flex items-center justify-center gap-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#181818] hover:bg-neutral-50 dark:hover:bg-[#222222] disabled:opacity-60 py-3.5 px-5 text-sm font-semibold text-neutral-900 dark:text-neutral-100 shadow-xs transition-colors"
-              >
-                <svg aria-hidden="true" className="h-5 w-5 shrink-0" viewBox="0 0 48 48">
-                  <path
-                    fill="#EA4335"
-                    d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"
-                  />
-                  <path
-                    fill="#4285F4"
-                    d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"
-                  />
-                  <path
-                    fill="#FBBC05"
-                    d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"
-                  />
-                  <path
-                    fill="#34A853"
-                    d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
-                  />
-                </svg>
-                <span>{loading ? 'Signing in with Google...' : 'Continue with Google'}</span>
-              </button>
+              {mode === 'register' && (
+                <div className="rounded-xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-[#181818] p-3.5 space-y-1.5">
+                  <label
+                    htmlFor="register-username"
+                    className="flex items-center gap-1.5 text-xs font-semibold text-neutral-700 dark:text-neutral-300"
+                  >
+                    <Sparkles className="h-3.5 w-3.5 text-[#FF6B35]" />
+                    <span>Preferred @username (optional)</span>
+                  </label>
+                  <div className="flex items-center rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#101010] px-3 py-2">
+                    <span className="text-xs font-mono text-neutral-400 mr-1">@</span>
+                    <input
+                      id="register-username"
+                      type="text"
+                      value={preferredUsername}
+                      onChange={(e) => handleUsernameChange(e.target.value)}
+                      placeholder="auto_generated_from_google"
+                      maxLength={24}
+                      className="w-full bg-transparent text-xs text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 focus:outline-hidden"
+                    />
+                  </div>
+                  <p className="text-[11px] text-neutral-500">
+                    Leave blank to auto-generate a unique handle, or customize anytime in Settings.
+                  </p>
+                </div>
+              )}
 
-              {inIframe && !error && (
+              {inIframe && iframeOAuthUrl ? (
+                <a
+                  href={iframeOAuthUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  onClick={() => {
+                    setError(null);
+                    setPendingOAuthUsername(mode === 'register' ? preferredUsername : '');
+                    setAwaitingTabAuth(true);
+                  }}
+                  className="w-full flex items-center justify-center gap-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#181818] hover:bg-neutral-50 dark:hover:bg-[#222222] py-3.5 px-5 text-sm font-semibold text-neutral-900 dark:text-neutral-100 shadow-xs transition-colors"
+                >
+                  {googleButtonContent}
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => void handleGoogleSignIn()}
+                  className="w-full flex items-center justify-center gap-3 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-[#181818] hover:bg-neutral-50 dark:hover:bg-[#222222] disabled:opacity-60 py-3.5 px-5 text-sm font-semibold text-neutral-900 dark:text-neutral-100 shadow-xs transition-colors"
+                >
+                  {googleButtonContent}
+                </button>
+              )}
+
+              {inIframe && (
                 <div className="text-center">
                   <a
-                    href={fullTabSignInUrl}
+                    href={fullTabFallbackUrl}
                     target="_blank"
                     rel="noopener noreferrer"
+                    onClick={() => setAwaitingTabAuth(true)}
                     className="inline-flex items-center gap-1.5 text-xs text-neutral-500 hover:text-[#FF6B35] transition-colors"
                   >
                     <ExternalLink className="h-3.5 w-3.5" />
-                    <span>Pop-ups blocked? Open in full tab to sign in</span>
+                    <span>Open ChatFlow in a full tab</span>
                   </a>
                 </div>
               )}
@@ -345,7 +451,6 @@ export const AuthScreen: React.FC = () => {
                   onClick={() => {
                     setShowQrLink(true);
                     setError(null);
-                    setShowRedirectRecovery(false);
                   }}
                   className="inline-flex items-center gap-1.5 text-xs text-neutral-500 hover:text-[#FF6B35] transition-colors"
                 >

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { BrowserRouter } from 'react-router-dom';
 import {
@@ -34,11 +34,18 @@ import {
   clearAllOfflinePrivateData,
   loadCachedConversations,
 } from './lib/offlineStore';
-import { signOutGoogle } from './lib/googleAuth';
-import { getSupabaseClient, initSupabaseClient } from './lib/supabase';
+import {
+  AUTH_BROADCAST_CHANNEL,
+  consumePendingOAuthUsername,
+  mapSupabaseOAuthError,
+  signOutSupabaseAuth,
+} from './lib/supabaseAuth';
+import { initSupabaseClient } from './lib/supabase';
 import { wsClient } from './lib/wsClient';
 import { useChatStore, type NavSection } from './store/useChatStore';
 import type { AuthUser, ConversationSummary } from './types/chatflow';
+
+const inFlightPkceExchanges = new Map<string, Promise<string | null>>();
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -74,6 +81,7 @@ function ChatFlowShell() {
   } = useChatStore();
 
   const [loadingConvs, setLoadingConvs] = useState(false);
+  const exchangeInFlightRef = useRef<string | null>(null);
   const isOAuthCallback =
     typeof window !== 'undefined' && window.location.pathname === '/auth/supabase-callback';
 
@@ -103,22 +111,43 @@ function ChatFlowShell() {
     if (!isOAuthCallback) return;
     let cancelled = false;
 
+    const broadcastAuthEvent = (payload: Record<string, unknown>) => {
+      if (typeof BroadcastChannel !== 'undefined') {
+        try {
+          const ch = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
+          ch.postMessage(payload);
+          ch.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+
     const finishCallback = async () => {
       try {
         const supa = await initSupabaseClient();
         if (!supa) throw new Error('Supabase client unavailable');
 
         const params = new URLSearchParams(window.location.search);
-        const oauthError = params.get('error_description') || params.get('error');
+        const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+        const oauthError =
+          params.get('error') ||
+          hashParams.get('error') ||
+          params.get('error_description') ||
+          hashParams.get('error_description');
+        const oauthDesc = params.get('error_description') || hashParams.get('error_description');
+
         if (oauthError) {
+          const mapped = mapSupabaseOAuthError(oauthError, oauthDesc);
+          broadcastAuthEvent({ type: 'CHATFLOW_SUPABASE_OAUTH_ERROR', error: mapped.message });
           if (window.opener) {
             window.opener.postMessage(
-              { type: 'CHATFLOW_SUPABASE_OAUTH', error: oauthError },
+              { type: 'CHATFLOW_SUPABASE_OAUTH', error: mapped.message },
               window.location.origin,
             );
             window.close();
           } else if (!cancelled) {
-            window.history.replaceState({}, '', `/?auth_error=${encodeURIComponent(oauthError)}`);
+            window.history.replaceState({}, '', `/?auth_error=${encodeURIComponent(mapped.message)}`);
           }
           return;
         }
@@ -126,9 +155,17 @@ function ChatFlowShell() {
         const code = params.get('code');
         let accessToken: string | null = null;
         if (code) {
-          const { data, error } = await supa.auth.exchangeCodeForSession(code);
-          if (error) throw error;
-          accessToken = data.session?.access_token ?? null;
+          // Deduplicate PKCE exchange across React StrictMode double-mounts
+          let pending = inFlightPkceExchanges.get(code);
+          if (!pending) {
+            pending = (async () => {
+              const { data, error } = await supa.auth.exchangeCodeForSession(code);
+              if (error) throw mapSupabaseOAuthError(error.message);
+              return data.session?.access_token ?? null;
+            })();
+            inFlightPkceExchanges.set(code, pending);
+          }
+          accessToken = await pending;
         } else {
           const { data } = await supa.auth.getSession();
           accessToken = data.session?.access_token ?? null;
@@ -144,26 +181,32 @@ function ChatFlowShell() {
         }
 
         if (accessToken && !cancelled) {
+          const preferredUsername = consumePendingOAuthUsername();
           const ex = await apiFetch<{ accessToken: string; user: AuthUser }>(
             '/api/v1/auth/supabase-exchange',
             {
               method: 'POST',
-              body: JSON.stringify({ supabaseAccessToken: accessToken }),
+              body: JSON.stringify({
+                supabaseAccessToken: accessToken,
+                username: preferredUsername,
+                redirectTo: '/auth/supabase-callback',
+                deviceName: navigator.platform || 'Web Browser',
+              }),
             },
           );
           setInMemoryToken(ex.accessToken);
           setUser(ex.user);
           wsClient.connect();
+          broadcastAuthEvent({ type: 'CHATFLOW_SUPABASE_OAUTH_COMPLETE' });
           window.history.replaceState({}, '', '/');
         } else if (!cancelled) {
-          window.history.replaceState(
-            {},
-            '',
-            `/?auth_error=${encodeURIComponent('Google Sign-In did not return an active session. Please try again.')}`,
-          );
+          const msg = 'Google Sign-In did not return an active session. Please try again.';
+          broadcastAuthEvent({ type: 'CHATFLOW_SUPABASE_OAUTH_ERROR', error: msg });
+          window.history.replaceState({}, '', `/?auth_error=${encodeURIComponent(msg)}`);
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : 'Google Sign-In callback failed';
+        broadcastAuthEvent({ type: 'CHATFLOW_SUPABASE_OAUTH_ERROR', error: message });
         if (window.opener) {
           window.opener.postMessage(
             {
@@ -187,10 +230,40 @@ function ChatFlowShell() {
     };
   }, [isOAuthCallback, setAuthChecked, setUser]);
 
-  // Bootstrap authenticated session via HttpOnly cookie or Supabase OAuth session
+  // Bootstrap authenticated session via HttpOnly cookie or Supabase OAuth session,
+  // and keep Supabase token refresh + sign-out synchronized.
   useEffect(() => {
     if (isOAuthCallback) return;
     let cancelled = false;
+    let unsubscribeAuth: (() => void) | null = null;
+
+    const exchangeSupabaseSession = async (accessToken: string) => {
+      if (exchangeInFlightRef.current === accessToken) return;
+      exchangeInFlightRef.current = accessToken;
+      try {
+        const preferredUsername = consumePendingOAuthUsername();
+        const ex = await apiFetch<{ accessToken: string; user: AuthUser }>(
+          '/api/v1/auth/supabase-exchange',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              supabaseAccessToken: accessToken,
+              username: preferredUsername,
+              deviceName: navigator.platform || 'Web Browser',
+            }),
+          },
+        );
+        if (!cancelled) {
+          setInMemoryToken(ex.accessToken);
+          setUser(ex.user);
+          wsClient.connect();
+        }
+      } finally {
+        if (exchangeInFlightRef.current === accessToken) {
+          exchangeInFlightRef.current = null;
+        }
+      }
+    };
 
     const bootstrap = async () => {
       try {
@@ -205,18 +278,7 @@ function ChatFlowShell() {
           try {
             const { data } = await supa.auth.getSession();
             if (data.session?.access_token) {
-              const ex = await apiFetch<{ accessToken: string; user: AuthUser }>(
-                '/api/v1/auth/supabase-exchange',
-                {
-                  method: 'POST',
-                  body: JSON.stringify({ supabaseAccessToken: data.session.access_token }),
-                },
-              );
-              if (!cancelled) {
-                setInMemoryToken(ex.accessToken);
-                setUser(ex.user);
-                wsClient.connect();
-              }
+              await exchangeSupabaseSession(data.session.access_token);
             }
           } catch {
             // stay on AuthScreen
@@ -225,13 +287,35 @@ function ChatFlowShell() {
       } finally {
         if (!cancelled) setAuthChecked(true);
       }
+
+      const supa = await initSupabaseClient();
+      if (supa && !cancelled) {
+        const { data } = supa.auth.onAuthStateChange((event, session) => {
+          if (cancelled) return;
+          if (event === 'SIGNED_OUT') {
+            wsClient.disconnect();
+            setInMemoryToken(null);
+            resetOnLogout();
+            return;
+          }
+          if (
+            (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') &&
+            session?.access_token &&
+            !useChatStore.getState().user
+          ) {
+            void exchangeSupabaseSession(session.access_token).catch(() => {});
+          }
+        });
+        unsubscribeAuth = () => data.subscription.unsubscribe();
+      }
     };
 
     void bootstrap();
     return () => {
       cancelled = true;
+      unsubscribeAuth?.();
     };
-  }, [isOAuthCallback, setAuthChecked, setUser]);
+  }, [isOAuthCallback, resetOnLogout, setAuthChecked, setUser]);
 
   // Load conversations once authenticated
   useEffect(() => {
@@ -332,11 +416,7 @@ function ChatFlowShell() {
     } catch {
       // continue local cleanup
     }
-    await signOutGoogle();
-    const supa = getSupabaseClient();
-    if (supa) {
-      void supa.auth.signOut().catch(() => {});
-    }
+    await signOutSupabaseAuth();
     wsClient.disconnect();
     setInMemoryToken(null);
     await clearAllOfflinePrivateData();

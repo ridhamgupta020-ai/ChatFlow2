@@ -71,6 +71,13 @@ export const SettingsAndProfileView: React.FC<{ initialTab?: SettingsTab }> = ({
   const [qrLookupToken, setQrLookupToken] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
 
+  useEffect(() => {
+    if (!user) return;
+    setDisplayName(user.displayName || '');
+    setUsername(user.username || '');
+    setAbout(user.about || '');
+  }, [user?.id, user?.displayName, user?.username, user?.about]);
+
   // Blocked users
   const [blockedUsers, setBlockedUsers] = useState<Array<{ user: PublicUser | null; blockedAt: string }>>([]);
 
